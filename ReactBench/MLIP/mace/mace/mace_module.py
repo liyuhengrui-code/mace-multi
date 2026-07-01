@@ -12,6 +12,12 @@ from torchmetrics import MeanAbsoluteError, MeanAbsolutePercentageError, CosineS
 from mace import data
 from mace.tools.utils import AtomicNumberTable
 from mace.data.atomic_data import get_data_loader
+from mace.tools.committee_bootstrap import (
+    CommitteeBootstrapDataset,
+    create_committee_bootstrap_loader,
+    get_batch_committee_head_idx,
+)
+from mace.tools.committee_loss import committee_head_energy_forces_loss
 from mace.calculators import mace_off
 from mace.utils import average_over_batch_metrics, pretty_print
 import mace.utils as utils_diff
@@ -23,6 +29,40 @@ LR_SCHEDULER = {
 }
 
 
+def has_committee_outputs(output: Dict) -> bool:
+    committee = output.get("committee")
+    return (
+        isinstance(committee, dict)
+        and committee.get("energy") is not None
+    )
+
+
+def committee_mean_energy_forces(output: Dict) -> Tuple[torch.Tensor, torch.Tensor, Dict]:
+    committee = output["committee"]
+    energy = committee["energy"]
+    forces = committee.get("forces")
+    if energy.ndim != 2:
+        raise RuntimeError("committee energy must have shape [n_heads, n_graphs]")
+    if forces is None:
+        raise RuntimeError("committee forces are required for committee evaluation")
+    if forces.ndim != 3:
+        raise RuntimeError("committee forces must have shape [n_heads, n_atoms, 3]")
+
+    atom_force_uncertainty = forces.std(dim=0, unbiased=False).mean(dim=-1)
+    force_std_max = atom_force_uncertainty.max().item()
+
+    return (
+        energy.mean(dim=0),
+        forces.mean(dim=0),
+        {
+            "Committee_E_STD": energy.std(dim=0, unbiased=False).mean().item(),
+            "Committee_F_STD": force_std_max,
+            "Committee_F_STD_MEAN": atom_force_uncertainty.mean().item(),
+            "Committee_F_STD_MAX": force_std_max,
+        },
+    )
+
+
 class PotentialModule(LightningModule):
     def __init__(
         self,
@@ -32,10 +72,7 @@ class PotentialModule(LightningModule):
     ) -> None:
         super().__init__()
         
-        self.potential = mace_off(model=model_config["pretrained"]).models[0]
-        
-        for param in self.potential.parameters():
-            param.requires_grad = True
+        self.potential = self._init_potential(model_config)
         
         # ---MACE-OFF Specific Configurations---
         self.mace_off_atom_reference = {
@@ -58,6 +95,43 @@ class PotentialModule(LightningModule):
         self.MAEEval = MeanAbsoluteError()
         self.MAPEEval = MeanAbsolutePercentageError()
         self.cosineEval = CosineSimilarity(reduction="mean")
+
+
+    def _init_potential(self, model_config: Dict) -> torch.nn.Module:
+        if "source_checkpoint_path" in model_config:
+            return self._init_committee_potential(model_config)
+
+        potential = mace_off(model=model_config["pretrained"]).models[0]
+        for parameter in potential.parameters():
+            parameter.requires_grad = True
+        return potential
+
+    def _init_committee_potential(self, model_config: Dict) -> torch.nn.Module:
+        committee_size = model_config.get("committee_size")
+        if committee_size is None:
+            raise ValueError(
+                "committee_size must be set when source_checkpoint_path is used"
+            )
+
+        from mace.tools.committee_init import (
+            attach_committee_readouts,
+            load_source_potential,
+            unfreeze_backbone_for_committee,
+        )
+
+        potential = load_source_potential(
+            model_config["source_checkpoint_path"],
+            map_location=model_config.get("map_location", "cpu"),
+        )
+        attach_committee_readouts(
+            potential,
+            committee_size=int(committee_size),
+            seed=model_config.get("committee_seed"),
+            init_std=model_config.get("committee_init_std"),
+        )
+        if model_config.get("committee_train_backbone", False):
+            unfreeze_backbone_for_committee(potential)
+        return potential
 
     def configure_optimizers(self):
         optimizer = torch.optim.AdamW(
@@ -91,6 +165,40 @@ class PotentialModule(LightningModule):
             )
             print("# of training data: ", len(self.train_dataset))
             print("# of validation data: ", len(self.val_dataset))
+            if self.training_config.get("committee_bootstrap", False):
+                committee_size = self.training_config.get("committee_size")
+                if committee_size is None:
+                    committee_readouts = getattr(
+                        self.potential,
+                        "committee_readouts",
+                        None,
+                    )
+                    if committee_readouts is None:
+                        raise ValueError(
+                            "committee_size must be set when committee_bootstrap "
+                            "is enabled for a model without committee_readouts"
+                        )
+                    committee_size = len(committee_readouts)
+                self.train_dataset = CommitteeBootstrapDataset(
+                    self.train_dataset,
+                    committee_size=committee_size,
+                    samples_per_head=self.training_config.get(
+                        "committee_bootstrap_samples_per_head"
+                    ),
+                    sample_fraction=self.training_config.get(
+                        "committee_bootstrap_sample_fraction",
+                        0.9,
+                    ),
+                    strategy=self.training_config.get(
+                        "committee_data_strategy",
+                        "bootstrap",
+                    ),
+                    seed=self.training_config.get("committee_bootstrap_seed", 0),
+                )
+                print(
+                    "# of committee bootstrap training data: ",
+                    len(self.train_dataset),
+                )
         elif stage == "test":
             self.test_dataset = data.dataset_from_sharded_hdf5(
                 self.training_config["datadir"] + "/test/", 
@@ -103,6 +211,21 @@ class PotentialModule(LightningModule):
             raise NotImplementedError
 
     def train_dataloader(self) -> DataLoader:
+        if isinstance(self.train_dataset, CommitteeBootstrapDataset):
+            return create_committee_bootstrap_loader(
+                self.train_dataset,
+                batch_size=self.training_config["bz"],
+                drop_last=True,
+                shuffle_batches=self.training_config.get(
+                    "committee_bootstrap_shuffle_batches",
+                    True,
+                ),
+                batch_schedule=self.training_config.get(
+                    "committee_batch_schedule",
+                    "shuffle",
+                ),
+                seed=self.training_config.get("committee_bootstrap_seed", 0),
+            )
         return get_data_loader(
             self.train_dataset, 
             batch_size=self.training_config["bz"], 
@@ -123,14 +246,44 @@ class PotentialModule(LightningModule):
 
     @torch.enable_grad()
     def compute_loss(self, batch):
-        res = self.potential.forward(batch.to(self.device), training=self.training) 
-        hat_ae = res["energy"].to(self.device)
-        hat_forces = res["forces"].to(self.device)
+        batch = batch.to(self.device)
+        res = self.potential.forward(batch, training=self.training)
+        committee_head_idx = get_batch_committee_head_idx(batch)
         ae = batch.energy.to(self.device)
         forces = batch.forces.to(self.device)
 
-        eloss = self.loss_fn(ae, hat_ae)
-        floss = self.loss_fn(forces, hat_forces)
+        extra_info = {}
+        if committee_head_idx is None:
+            if has_committee_outputs(res):
+                if self.training:
+                    raise RuntimeError(
+                        "committee training batches must include committee_head_idx"
+                    )
+                hat_ae, hat_forces, extra_info = committee_mean_energy_forces(res)
+                hat_ae = hat_ae.to(self.device)
+                hat_forces = hat_forces.to(self.device)
+            else:
+                hat_ae = res["energy"].to(self.device)
+                hat_forces = res["forces"].to(self.device)
+            eloss = self.loss_fn(ae, hat_ae)
+            floss = self.loss_fn(forces, hat_forces)
+            loss = eloss + 100 * floss
+        else:
+            if "committee" not in res:
+                raise RuntimeError(
+                    "committee_head_idx was provided but model did not return "
+                    "committee outputs"
+                )
+            hat_ae = res["committee"]["energy"][committee_head_idx].to(self.device)
+            hat_forces = res["committee"]["forces"][committee_head_idx].to(self.device)
+            eloss = self.loss_fn(ae, hat_ae)
+            floss = self.loss_fn(forces, hat_forces)
+            loss = committee_head_energy_forces_loss(
+                output=res,
+                ref=batch,
+                head_idx=committee_head_idx,
+            )
+
         # fcosloss = 1 - self.cosineEval(hat_forces, forces)
         info = {
             "MAE_E": self.MAEEval(hat_ae, ae).item(),
@@ -141,8 +294,8 @@ class PotentialModule(LightningModule):
             "Loss_E": eloss.item(),
             "Loss_F": floss.item(),
         }
+        info.update(extra_info)
 
-        loss = eloss + 100 * floss
         return loss, info
 
     def training_step(self, batch, batch_idx):

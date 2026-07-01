@@ -428,12 +428,18 @@ class ScaleShiftMACE(MACE):
         # Add E_0 and (scaled) interaction energy
         total_energy = e0 + inter_e
         node_energy = node_e0 + node_inter_es
+        committee_readouts = getattr(self, "committee_readouts", None)
+        compute_committee_force = (
+            isinstance(committee_readouts, torch.nn.ModuleList)
+            and len(committee_readouts) > 0
+            and compute_force
+        )
         forces, virials, stress, hessian = get_outputs(
             energy=inter_e,
             positions=data["positions"],
             displacement=displacement,
             cell=data["cell"],
-            training=training,
+            training=(training or compute_committee_force),
             compute_force=compute_force,
             compute_virials=compute_virials,
             compute_stress=compute_stress,
@@ -450,6 +456,92 @@ class ScaleShiftMACE(MACE):
             "displacement": displacement,
             "node_feats": node_feats_out,
         }
+        if isinstance(committee_readouts, torch.nn.ModuleList):
+            if len(committee_readouts) == 0:
+                output["committee"] = {
+                    "energy": e0.new_empty((0, num_graphs)),
+                    "forces": None,
+                }
+            else:
+                committee_energies = []
+                committee_inter_energies = []
+                for readout_stack in committee_readouts:
+                    if len(readout_stack) != len(node_feats_list):
+                        raise RuntimeError(
+                            "committee readout stack length does not match node "
+                            "feature list length"
+                        )
+                    committee_node_es_list = [pair_node_energy]
+                    for committee_node_feats, committee_readout in zip(
+                        node_feats_list,
+                        readout_stack,
+                    ):
+                        committee_node_es = committee_readout(
+                            committee_node_feats,
+                            node_heads,
+                        )
+                        if committee_node_es.shape[-1] != 1:
+                            raise RuntimeError(
+                                "committee readout must return a single scalar per node"
+                            )
+                        committee_node_es = committee_node_es.squeeze(-1)
+                        if committee_node_es.shape != pair_node_energy.shape:
+                            raise RuntimeError(
+                                "committee energy shape mismatch between pair energy "
+                                "and readout contribution"
+                            )
+                        committee_node_es_list.append(committee_node_es)
+                    committee_node_inter_es = torch.sum(
+                        torch.stack(committee_node_es_list, dim=0),
+                        dim=0,
+                    )
+                    committee_node_inter_es = self.scale_shift(
+                        committee_node_inter_es,
+                        node_heads,
+                    )
+                    committee_inter_e = scatter_sum(
+                        src=committee_node_inter_es,
+                        index=data["batch"],
+                        dim=-1,
+                        dim_size=num_graphs,
+                    )
+                    if committee_inter_e.shape != e0.shape:
+                        raise RuntimeError(
+                            "committee energy shape mismatch between e0 and "
+                            "interaction energy"
+                        )
+                    committee_inter_energies.append(committee_inter_e)
+                    committee_energies.append(e0 + committee_inter_e)
+
+                committee_output = {
+                    "energy": torch.stack(committee_energies, dim=0),
+                    "forces": None,
+                }
+                if compute_force:
+                    committee_forces = []
+                    for committee_index, committee_inter_e in enumerate(
+                        committee_inter_energies
+                    ):
+                        retain_committee_graph = (
+                            training
+                            or committee_index < len(committee_inter_energies) - 1
+                        )
+                        committee_force, _, _, _ = get_outputs(
+                            energy=committee_inter_e,
+                            positions=data["positions"],
+                            displacement=displacement,
+                            cell=data["cell"],
+                            training=retain_committee_graph,
+                            compute_force=True,
+                            compute_virials=False,
+                            compute_stress=False,
+                            compute_hessian=False,
+                        )
+                        if committee_force is None:
+                            raise RuntimeError("committee force computation failed")
+                        committee_forces.append(committee_force)
+                    committee_output["forces"] = torch.stack(committee_forces, dim=0)
+                output["committee"] = committee_output
 
         return output
 
