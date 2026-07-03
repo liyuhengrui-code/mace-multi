@@ -461,11 +461,39 @@ class ScaleShiftMACE(MACE):
                 output["committee"] = {
                     "energy": e0.new_empty((0, num_graphs)),
                     "forces": None,
+                    "head_indices": torch.empty(
+                        0, device=e0.device, dtype=torch.long
+                    ),
                 }
             else:
+                committee_head_indices = list(range(len(committee_readouts)))
+                requested_head_idx = (
+                    data.get("committee_head_idx")
+                    if isinstance(data, dict)
+                    else data["committee_head_idx"]
+                )
+                if requested_head_idx is not None:
+                    if not torch.is_tensor(requested_head_idx):
+                        requested_head_idx = torch.as_tensor(requested_head_idx)
+                    unique_head_idx = torch.unique(requested_head_idx.detach().cpu())
+                    if unique_head_idx.numel() != 1:
+                        raise RuntimeError(
+                            "committee_head_idx must contain a single committee head"
+                        )
+                    requested_head_idx = int(unique_head_idx.item())
+                    if (
+                        requested_head_idx < 0
+                        or requested_head_idx >= len(committee_readouts)
+                    ):
+                        raise IndexError(
+                            "committee_head_idx is out of range for committee readouts"
+                        )
+                    committee_head_indices = [requested_head_idx]
+
                 committee_energies = []
                 committee_inter_energies = []
-                for readout_stack in committee_readouts:
+                for committee_head_idx in committee_head_indices:
+                    readout_stack = committee_readouts[committee_head_idx]
                     if len(readout_stack) != len(node_feats_list):
                         raise RuntimeError(
                             "committee readout stack length does not match node "
@@ -516,6 +544,11 @@ class ScaleShiftMACE(MACE):
                 committee_output = {
                     "energy": torch.stack(committee_energies, dim=0),
                     "forces": None,
+                    "head_indices": torch.tensor(
+                        committee_head_indices,
+                        device=e0.device,
+                        dtype=torch.long,
+                    ),
                 }
                 if compute_force:
                     committee_forces = []

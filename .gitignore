@@ -3,3 +3,6 @@ __pycache__/
 *.ckpt
 test*/
 dependencies/
+# Local data and experiment outputs
+/active_learning/
+/data/

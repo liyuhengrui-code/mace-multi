@@ -316,6 +316,21 @@ class CommitteeInitTest(unittest.TestCase):
         self.assertEqual(output["energy"].shape, (batch.num_graphs,))
 
     @unittest.skipUnless(CKPT_PATH.exists(), "source checkpoint is not available")
+    def test_forward_routes_committee_head_idx_to_single_head(self):
+        model = load_source_potential(CKPT_PATH, map_location="cpu")
+        attach_committee_readouts(model, committee_size=3, seed=7)
+        batch = self.make_water_batch(model)
+        data = batch.to_dict()
+        data["committee_head_idx"] = torch.tensor([2])
+
+        output = model(data, compute_force=False)
+
+        self.assertEqual(output["committee"]["energy"].shape, (1, batch.num_graphs))
+        self.assertTrue(
+            torch.equal(output["committee"]["head_indices"], torch.tensor([2]))
+        )
+
+    @unittest.skipUnless(CKPT_PATH.exists(), "source checkpoint is not available")
     def test_forward_returns_committee_force_outputs(self):
         model = load_source_potential(CKPT_PATH, map_location="cpu")
         attach_committee_readouts(model, committee_size=3, seed=7)
