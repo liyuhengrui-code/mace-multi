@@ -545,6 +545,46 @@ class PotentialModuleCommitteeTest(unittest.TestCase):
         self.assertEqual(info["Committee_F_STD_MAX"], expected_force_std_max.item())
         self.assertEqual(info["Committee_F_STD"], expected_force_std_max.item())
 
+    def test_eval_compute_loss_adds_structure_calibration_values(self):
+        module = make_module(FakeCommitteePotential())
+        module.eval()
+        batch = make_batch()
+
+        _loss, info = module.compute_loss(batch)
+
+        self.assertIn("committee-struct_uncertainty_max_values", info)
+        self.assertIn("committee-struct_error_max_values", info)
+        self.assertEqual(len(info["committee-struct_uncertainty_max_values"]), 2)
+        self.assertEqual(len(info["committee-struct_error_max_values"]), 2)
+        self.assertGreater(info["committee-struct_error_max_values"][1], 0.0)
+
+    def test_committee_calibration_epoch_metrics_use_structure_level_rankings(self):
+        module = make_module(FakeCommitteePotential())
+        step_outputs = [
+            {
+                "val-committee-struct_uncertainty_max_values": [0.1, 0.3, 0.2],
+                "val-committee-struct_error_max_values": [1.0, 3.0, 2.0],
+                "val-committee-struct_uncertainty_mean_values": [0.2, 0.1, 0.3],
+                "val-committee-struct_error_mean_values": [2.0, 1.0, 3.0],
+            }
+        ]
+
+        metrics = module._committee_calibration_epoch_metrics(step_outputs)
+
+        self.assertEqual(metrics["val-committee-calibration_structure_count"], 3.0)
+        self.assertAlmostEqual(
+            metrics["val-committee-struct_force_spearman_max"],
+            1.0,
+        )
+        self.assertAlmostEqual(
+            metrics["val-committee-struct_force_kendall_max"],
+            1.0,
+        )
+        self.assertAlmostEqual(
+            metrics["val-committee-struct_force_spearman_mean"],
+            1.0,
+        )
+
     def test_eval_committee_mean_metrics_use_mev_units(self):
         module = make_module(FakeCommitteePotentialVariableAtoms())
         module.eval()
@@ -789,8 +829,11 @@ class PotentialModuleCommitteeTest(unittest.TestCase):
                 "val-head-Loss_E": 4.0,
                 "val-head-Loss_F": 9.0,
                 "val-head-totloss": 904.0,
+                "val-head-energy_abs_error_sum": 1.0,
+                "val-head-energy_per_atom_abs_error_sum": 1.0,
                 "val-head-energy_sq_error_sum": 4.0,
                 "val-head-energy_error_count": 1.0,
+                "val-head-force_abs_error_sum": 3.0,
                 "val-head-force_sq_error_sum": 27.0,
                 "val-head-force_error_count": 3.0,
             },
@@ -811,19 +854,28 @@ class PotentialModuleCommitteeTest(unittest.TestCase):
                 "val-head-Loss_E": 2.0,
                 "val-head-Loss_F": 3.0,
                 "val-head-totloss": 302.0,
+                "val-head-energy_abs_error_sum": 1.0,
+                "val-head-energy_per_atom_abs_error_sum": 1.0,
                 "val-head-energy_sq_error_sum": 6.0,
                 "val-head-energy_error_count": 3.0,
+                "val-head-force_abs_error_sum": 3.0,
                 "val-head-force_sq_error_sum": 18.0,
                 "val-head-force_error_count": 9.0,
             },
         ])
 
+        self.assertEqual(metrics["val-committee-MAE_E_eV"], 0.5)
+        self.assertEqual(metrics["val-committee-MAE_E_per_atom_eV"], 0.5)
+        self.assertEqual(metrics["val-committee-MAE_F_eV_A"], 0.5)
         self.assertEqual(metrics["val-committee-MAE_E_meV"], 500.0)
         self.assertEqual(metrics["val-committee-MAE_E_per_atom_meV"], 500.0)
         self.assertEqual(metrics["val-committee-MAE_F_meV_A"], 500.0)
         self.assertEqual(metrics["val-committee-Loss_E"], 2.5)
         self.assertEqual(metrics["val-committee-Loss_F"], 3.75)
         self.assertEqual(metrics["val-committee-totloss"], 377.5)
+        self.assertEqual(metrics["val-head-MAE_E_eV"], 0.5)
+        self.assertEqual(metrics["val-head-MAE_E_per_atom_eV"], 0.5)
+        self.assertEqual(metrics["val-head-MAE_F_eV_A"], 0.5)
         self.assertEqual(metrics["val-head-Loss_E"], 2.5)
         self.assertEqual(metrics["val-head-Loss_F"], 3.75)
         self.assertEqual(metrics["val-head-totloss"], 377.5)
@@ -861,8 +913,11 @@ class PotentialModuleCommitteeTest(unittest.TestCase):
                 "val-head_0-Loss_E": 4.0,
                 "val-head_0-Loss_F": 9.0,
                 "val-head_0-totloss": 904.0,
+                "val-head_0-energy_abs_error_sum": 1.0,
+                "val-head_0-energy_per_atom_abs_error_sum": 1.0,
                 "val-head_0-energy_sq_error_sum": 4.0,
                 "val-head_0-energy_error_count": 1.0,
+                "val-head_0-force_abs_error_sum": 3.0,
                 "val-head_0-force_sq_error_sum": 27.0,
                 "val-head_0-force_error_count": 3.0,
             },
@@ -870,8 +925,11 @@ class PotentialModuleCommitteeTest(unittest.TestCase):
                 "val-head_0-Loss_E": 2.0,
                 "val-head_0-Loss_F": 3.0,
                 "val-head_0-totloss": 302.0,
+                "val-head_0-energy_abs_error_sum": 1.0,
+                "val-head_0-energy_per_atom_abs_error_sum": 1.0,
                 "val-head_0-energy_sq_error_sum": 6.0,
                 "val-head_0-energy_error_count": 3.0,
+                "val-head_0-force_abs_error_sum": 3.0,
                 "val-head_0-force_sq_error_sum": 18.0,
                 "val-head_0-force_error_count": 9.0,
             },
@@ -879,16 +937,25 @@ class PotentialModuleCommitteeTest(unittest.TestCase):
                 "val-head_1-Loss_E": 9.0,
                 "val-head_1-Loss_F": 2.0,
                 "val-head_1-totloss": 209.0,
+                "val-head_1-energy_abs_error_sum": 3.0,
+                "val-head_1-energy_per_atom_abs_error_sum": 3.0,
                 "val-head_1-energy_sq_error_sum": 18.0,
                 "val-head_1-energy_error_count": 2.0,
+                "val-head_1-force_abs_error_sum": 6.0,
                 "val-head_1-force_sq_error_sum": 12.0,
                 "val-head_1-force_error_count": 6.0,
             },
         ])
 
+        self.assertEqual(metrics["val-head_0-MAE_E_eV"], 0.5)
+        self.assertEqual(metrics["val-head_0-MAE_E_per_atom_eV"], 0.5)
+        self.assertEqual(metrics["val-head_0-MAE_F_eV_A"], 0.5)
         self.assertEqual(metrics["val-head_0-Loss_E"], 2.5)
         self.assertEqual(metrics["val-head_0-Loss_F"], 3.75)
         self.assertEqual(metrics["val-head_0-totloss"], 377.5)
+        self.assertEqual(metrics["val-head_1-MAE_E_eV"], 1.5)
+        self.assertEqual(metrics["val-head_1-MAE_E_per_atom_eV"], 1.5)
+        self.assertEqual(metrics["val-head_1-MAE_F_eV_A"], 1.0)
         self.assertEqual(metrics["val-head_1-Loss_E"], 9.0)
         self.assertEqual(metrics["val-head_1-Loss_F"], 2.0)
         self.assertEqual(metrics["val-head_1-totloss"], 209.0)

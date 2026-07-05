@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 from typing import Optional, Sequence
 
 from pytorch_lightning import Trainer, seed_everything
-from pytorch_lightning.callbacks import LearningRateMonitor, ModelCheckpoint
+from pytorch_lightning.callbacks import Callback, LearningRateMonitor, ModelCheckpoint
 from pytorch_lightning.loggers import CSVLogger
 from pytorch_lightning.strategies import DDPStrategy
 
@@ -31,6 +32,66 @@ DEFAULT_SEED_BASE = 20260701
 ROUND_SEED_STRIDE = 100
 BOOTSTRAP_SEED_OFFSET = 10
 GLOBAL_SEED_OFFSET = 20
+
+
+class MinStepMetricEarlyStopping(Callback):
+    def __init__(
+        self,
+        monitor: str,
+        mode: str = "max",
+        min_delta: float = 0.0,
+        patience: int = 2,
+        min_steps: int = 0,
+    ) -> None:
+        super().__init__()
+        if mode not in {"min", "max"}:
+            raise ValueError("mode must be 'min' or 'max'")
+        if patience < 0:
+            raise ValueError("patience must be non-negative")
+        self.monitor = monitor
+        self.mode = mode
+        self.min_delta = float(min_delta)
+        self.patience = int(patience)
+        self.min_steps = int(min_steps)
+        self.best_score = None
+        self.wait_count = 0
+
+    def _to_float(self, value):
+        if hasattr(value, "detach"):
+            value = value.detach().cpu().item()
+        return float(value)
+
+    def _improved(self, current: float) -> bool:
+        if self.best_score is None:
+            return True
+        if self.mode == "max":
+            return current > self.best_score + self.min_delta
+        return current < self.best_score - self.min_delta
+
+    def on_validation_end(self, trainer, pl_module) -> None:
+        if trainer.global_step < self.min_steps:
+            return
+        metrics = trainer.callback_metrics
+        if self.monitor not in metrics:
+            return
+        current = self._to_float(metrics[self.monitor])
+        if not math.isfinite(current):
+            return
+        if self._improved(current):
+            self.best_score = current
+            self.wait_count = 0
+            return
+        self.wait_count += 1
+        if self.wait_count >= self.patience:
+            trainer.should_stop = True
+            if trainer.is_global_zero:
+                print(
+                    "Stopping early on "
+                    f"{self.monitor}={current:.6f}; "
+                    f"best={self.best_score:.6f}; "
+                    f"patience={self.patience}; "
+                    f"global_step={trainer.global_step}"
+                )
 
 
 def _flag_was_provided(argv: Sequence[str], flag: str) -> bool:
@@ -123,6 +184,24 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--checkpoint-monitor", default="val-committee-MAE_F_meV_A")
     parser.add_argument("--checkpoint-mode", choices=("min", "max"), default="min")
     parser.add_argument("--checkpoint-every-n-epochs", type=int, default=1)
+    parser.add_argument(
+        "--committee-correlation-kendall",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Compute Kendall tau-b for structure-level uncertainty calibration.",
+    )
+    parser.add_argument(
+        "--committee-correlation-early-stop",
+        action="store_true",
+        help="Enable early stopping based on structure-level uncertainty correlation.",
+    )
+    parser.add_argument(
+        "--committee-correlation-monitor",
+        default="val-committee-struct_force_spearman_max",
+    )
+    parser.add_argument("--committee-correlation-min-steps", type=int, default=2000)
+    parser.add_argument("--committee-correlation-patience", type=int, default=2)
+    parser.add_argument("--committee-correlation-min-delta", type=float, default=0.005)
     parser.add_argument("--seed", type=int, default=20260701)
 
     parser.add_argument("--wandb", action="store_true")
@@ -193,6 +272,7 @@ def build_configs(args: argparse.Namespace):
         "committee_bootstrap_seed": args.committee_bootstrap_seed,
         "energy_weight": args.energy_weight,
         "forces_weight": args.forces_weight,
+        "committee_correlation_compute_kendall": args.committee_correlation_kendall,
     }
     if args.committee_eval_batch_size is not None:
         training_config["committee_eval_bz"] = args.committee_eval_batch_size
@@ -257,6 +337,16 @@ def build_trainer(args: argparse.Namespace) -> Trainer:
                 enable_version_counter=False,
             )
         )
+    if args.committee_correlation_early_stop:
+        callbacks.append(
+            MinStepMetricEarlyStopping(
+                monitor=args.committee_correlation_monitor,
+                mode="max",
+                min_delta=args.committee_correlation_min_delta,
+                patience=args.committee_correlation_patience,
+                min_steps=args.committee_correlation_min_steps,
+            )
+        )
     callbacks.append(LearningRateMonitor(logging_interval="step"))
     strategy = "auto"
     if args.accelerator == "gpu" and args.devices and args.devices > 1:
@@ -306,6 +396,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     print(f"min_lr: {args.min_lr}")
     print(f"devices: {args.devices}")
     print(f"wandb: {args.wandb}")
+    print(f"committee_correlation_early_stop: {args.committee_correlation_early_stop}")
+    print(f"committee_correlation_monitor: {args.committee_correlation_monitor}")
     print(f"output_dir: {args.output_dir}")
 
     module = PotentialModule(

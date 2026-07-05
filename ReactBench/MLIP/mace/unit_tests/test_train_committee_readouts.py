@@ -2,6 +2,7 @@ import unittest
 from pathlib import Path
 
 from train_committee_readouts import (
+    MinStepMetricEarlyStopping,
     build_configs,
     build_trainer,
     normalize_val_check_interval,
@@ -42,6 +43,12 @@ class TrainCommitteeReadoutsScriptTest(unittest.TestCase):
         self.assertEqual(args.committee_validation_sample_fraction, 0.2)
         self.assertFalse(args.committee_train_drop_last)
         self.assertFalse(args.wandb_log_gradients)
+        self.assertTrue(args.committee_correlation_kendall)
+        self.assertFalse(args.committee_correlation_early_stop)
+        self.assertEqual(
+            args.committee_correlation_monitor,
+            "val-committee-struct_force_spearman_max",
+        )
 
     def test_default_configs_use_step_warmup_cosine_scheduler(self):
         args = parse_args([])
@@ -123,6 +130,7 @@ class TrainCommitteeReadoutsScriptTest(unittest.TestCase):
         self.assertFalse(training_config["committee_train_drop_last"])
         self.assertEqual(training_config["energy_weight"], 2.0)
         self.assertEqual(training_config["forces_weight"], 80.0)
+        self.assertTrue(training_config["committee_correlation_compute_kendall"])
 
     def test_smoke_flag_uses_twenty_epoch_four_gpu_wandb_settings(self):
         args = parse_args(["--smoke"])
@@ -179,6 +187,43 @@ class TrainCommitteeReadoutsScriptTest(unittest.TestCase):
 
         self.assertEqual(args.check_val_every_n_epoch, 167)
         self.assertEqual(trainer.check_val_every_n_epoch, 167)
+
+    def test_build_configs_can_disable_kendall_correlation_metric(self):
+        args = parse_args(["--no-committee-correlation-kendall"])
+
+        _, _, training_config = build_configs(args)
+
+        self.assertFalse(training_config["committee_correlation_compute_kendall"])
+
+    def test_trainer_adds_min_step_correlation_early_stopping_when_enabled(self):
+        args = parse_args([
+            "--accelerator",
+            "cpu",
+            "--devices",
+            "1",
+            "--max-epochs",
+            "1",
+            "--committee-correlation-early-stop",
+            "--committee-correlation-min-steps",
+            "3000",
+            "--committee-correlation-patience",
+            "3",
+            "--committee-correlation-min-delta",
+            "0.01",
+        ])
+
+        trainer = build_trainer(args)
+        early_stoppers = [
+            callback
+            for callback in trainer.callbacks
+            if isinstance(callback, MinStepMetricEarlyStopping)
+        ]
+
+        self.assertEqual(len(early_stoppers), 1)
+        self.assertEqual(early_stoppers[0].monitor, "val-committee-struct_force_spearman_max")
+        self.assertEqual(early_stoppers[0].min_steps, 3000)
+        self.assertEqual(early_stoppers[0].patience, 3)
+        self.assertEqual(early_stoppers[0].min_delta, 0.01)
 
     def test_trainer_checkpoint_policy_keeps_best_last_and_step_snapshots(self):
         args = parse_args([

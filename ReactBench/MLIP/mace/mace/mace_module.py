@@ -1,4 +1,4 @@
-from typing import Dict, Optional
+from typing import Dict, Optional, Sequence
 
 from pathlib import Path
 import math
@@ -364,6 +364,216 @@ class PotentialModule(LightningModule):
                 )
         return num_atoms.to(device=device, dtype=dtype)
 
+    @staticmethod
+    def _structure_reduce_atom_values(batch, values, num_graphs):
+        ptr = getattr(batch, "ptr", None)
+        if ptr is not None:
+            ptr = ptr.to(device=values.device, dtype=torch.long)
+            graph_values = [
+                values[int(ptr[index]): int(ptr[index + 1])]
+                for index in range(num_graphs)
+            ]
+        else:
+            atom_batch = getattr(batch, "batch", None)
+            if atom_batch is None:
+                if num_graphs != 1:
+                    raise RuntimeError(
+                        "batch ptr or atom-to-graph mapping is required for "
+                        "structure-level force metrics"
+                    )
+                graph_values = [values]
+            else:
+                atom_batch = atom_batch.to(device=values.device, dtype=torch.long)
+                graph_values = [
+                    values[atom_batch == index]
+                    for index in range(num_graphs)
+                ]
+        if any(graph_value.numel() == 0 for graph_value in graph_values):
+            raise RuntimeError("each structure must contain at least one atom")
+        means = torch.stack([graph_value.mean() for graph_value in graph_values])
+        maxes = torch.stack([graph_value.max() for graph_value in graph_values])
+        return means, maxes
+
+    @staticmethod
+    def _tensor_values(value) -> list[float]:
+        if value is None:
+            return []
+        if torch.is_tensor(value):
+            return [float(item) for item in value.detach().cpu().reshape(-1).tolist()]
+        if isinstance(value, (list, tuple)):
+            return [float(item) for item in value]
+        return [float(value)]
+
+    @classmethod
+    def _committee_structure_calibration_info(
+        cls,
+        uncertainty,
+        hat_forces,
+        forces,
+        batch,
+    ):
+        num_graphs = uncertainty["force_std_max"].numel()
+        atom_force_component_mae = torch.abs(hat_forces - forces).mean(dim=-1)
+        structure_error_mean, structure_error_max = cls._structure_reduce_atom_values(
+            batch=batch,
+            values=atom_force_component_mae,
+            num_graphs=num_graphs,
+        )
+        return {
+            "committee-struct_uncertainty_max_values": cls._tensor_values(
+                uncertainty["force_std_max"]
+            ),
+            "committee-struct_error_max_values": cls._tensor_values(
+                structure_error_max
+            ),
+            "committee-struct_uncertainty_mean_values": cls._tensor_values(
+                uncertainty["force_std_mean"]
+            ),
+            "committee-struct_error_mean_values": cls._tensor_values(
+                structure_error_mean
+            ),
+        }
+
+    @staticmethod
+    def _average_ranks(values: Sequence[float]) -> list[float]:
+        indexed_values = sorted(enumerate(values), key=lambda item: item[1])
+        ranks = [0.0 for _ in values]
+        cursor = 0
+        while cursor < len(indexed_values):
+            stop = cursor + 1
+            while stop < len(indexed_values) and indexed_values[stop][1] == indexed_values[cursor][1]:
+                stop += 1
+            average_rank = (cursor + stop - 1) / 2.0 + 1.0
+            for index in range(cursor, stop):
+                ranks[indexed_values[index][0]] = average_rank
+            cursor = stop
+        return ranks
+
+    @staticmethod
+    def _pearson_correlation(left: Sequence[float], right: Sequence[float]) -> float:
+        if len(left) != len(right) or len(left) < 2:
+            return float("nan")
+        left_mean = sum(left) / len(left)
+        right_mean = sum(right) / len(right)
+        left_centered = [value - left_mean for value in left]
+        right_centered = [value - right_mean for value in right]
+        numerator = sum(
+            left_value * right_value
+            for left_value, right_value in zip(left_centered, right_centered)
+        )
+        left_square = sum(value * value for value in left_centered)
+        right_square = sum(value * value for value in right_centered)
+        denominator = math.sqrt(left_square * right_square)
+        if denominator == 0.0:
+            return float("nan")
+        return numerator / denominator
+
+    @classmethod
+    def _spearman_correlation(cls, left: Sequence[float], right: Sequence[float]) -> float:
+        if len(left) != len(right) or len(left) < 2:
+            return float("nan")
+        return cls._pearson_correlation(
+            cls._average_ranks(left),
+            cls._average_ranks(right),
+        )
+
+    @staticmethod
+    def _kendall_tau_b(left: Sequence[float], right: Sequence[float]) -> float:
+        if len(left) != len(right) or len(left) < 2:
+            return float("nan")
+        concordant = 0
+        discordant = 0
+        left_ties = 0
+        right_ties = 0
+        for first in range(len(left) - 1):
+            for second in range(first + 1, len(left)):
+                left_delta = left[first] - left[second]
+                right_delta = right[first] - right[second]
+                if left_delta == 0.0 and right_delta == 0.0:
+                    continue
+                if left_delta == 0.0:
+                    left_ties += 1
+                elif right_delta == 0.0:
+                    right_ties += 1
+                elif left_delta * right_delta > 0.0:
+                    concordant += 1
+                else:
+                    discordant += 1
+        denominator = math.sqrt(
+            (concordant + discordant + left_ties)
+            * (concordant + discordant + right_ties)
+        )
+        if denominator == 0.0:
+            return float("nan")
+        return (concordant - discordant) / denominator
+
+    @staticmethod
+    def _extend_metric_values(target, source):
+        for key, values in source.items():
+            target.setdefault(key, []).extend(values)
+
+    @classmethod
+    def _calibration_values_from_outputs(cls, step_outputs):
+        step_outputs = cls._flatten_eval_outputs(step_outputs)
+        value_keys = (
+            "val-committee-struct_uncertainty_max_values",
+            "val-committee-struct_error_max_values",
+            "val-committee-struct_uncertainty_mean_values",
+            "val-committee-struct_error_mean_values",
+        )
+        values = {key: [] for key in value_keys}
+        for output in step_outputs:
+            for key in value_keys:
+                if key in output:
+                    values[key].extend(cls._tensor_values(output[key]))
+        return values
+
+    def _gather_calibration_values(self, local_values):
+        if not self._distributed_is_initialized():
+            return local_values
+        gathered_values = [None for _ in range(dist.get_world_size())]
+        dist.all_gather_object(gathered_values, local_values)
+        merged = {}
+        for values in gathered_values:
+            if values is not None:
+                self._extend_metric_values(merged, values)
+        return merged
+
+    def _committee_calibration_epoch_metrics(self, step_outputs):
+        local_values = self._calibration_values_from_outputs(step_outputs)
+        values = self._gather_calibration_values(local_values)
+        uncertainty_max = values.get("val-committee-struct_uncertainty_max_values", [])
+        error_max = values.get("val-committee-struct_error_max_values", [])
+        uncertainty_mean = values.get("val-committee-struct_uncertainty_mean_values", [])
+        error_mean = values.get("val-committee-struct_error_mean_values", [])
+        if len(uncertainty_max) == 0 or len(uncertainty_max) != len(error_max):
+            return {}
+
+        metrics = {
+            "val-committee-struct_force_spearman_max": self._spearman_correlation(
+                uncertainty_max,
+                error_max,
+            ),
+            "val-committee-struct_force_spearman_mean": self._spearman_correlation(
+                uncertainty_mean,
+                error_mean,
+            ),
+            "val-committee-calibration_structure_count": float(len(uncertainty_max)),
+        }
+        training_config = getattr(self, "training_config", {}) or {}
+        if training_config.get("committee_correlation_compute_kendall", True):
+            metrics.update({
+                "val-committee-struct_force_kendall_max": self._kendall_tau_b(
+                    uncertainty_max,
+                    error_max,
+                ),
+                "val-committee-struct_force_kendall_mean": self._kendall_tau_b(
+                    uncertainty_mean,
+                    error_mean,
+                ),
+            })
+        return metrics
+
     def _energy_mse_per_atom(self, batch, pred_energy, ref_energy):
         num_atoms = self._num_atoms_per_graph(
             batch=batch,
@@ -389,6 +599,11 @@ class PotentialModule(LightningModule):
         energy_sq_error = energy_per_atom_error.square()
         force_sq_error = force_error.square()
         return {
+            "committee-MAE_E_eV": abs_energy_error.mean().item(),
+            "committee-MAE_E_per_atom_eV": (
+                abs_energy_error / num_atoms
+            ).mean().item(),
+            "committee-MAE_F_eV_A": abs_force_error.mean().item(),
             "committee-MAE_E_meV": (abs_energy_error.mean() * 1000.0).item(),
             "committee-MAE_E_per_atom_meV": (
                 (abs_energy_error / num_atoms).mean() * 1000.0
@@ -446,6 +661,14 @@ class PotentialModule(LightningModule):
                         loss=loss,
                     )
                 )
+                extra_info.update(
+                    self._committee_structure_calibration_info(
+                        uncertainty=uncertainty,
+                        hat_forces=hat_forces,
+                        forces=forces,
+                        batch=batch,
+                    )
+                )
         else:
             if "committee" not in res:
                 raise RuntimeError(
@@ -478,8 +701,16 @@ class PotentialModule(LightningModule):
                 "Loss_E": eloss.item(),
                 "Loss_F": floss.item(),
                 "totloss": loss.item(),
+                "MAE_E_eV": torch.abs(energy_error).mean().item(),
+                "MAE_E_per_atom_eV": torch.abs(energy_per_atom_error).mean().item(),
+                "MAE_F_eV_A": torch.abs(force_error).mean().item(),
+                "energy_abs_error_sum": torch.abs(energy_error).sum().item(),
+                "energy_per_atom_abs_error_sum": (
+                    torch.abs(energy_per_atom_error).sum().item()
+                ),
                 "energy_sq_error_sum": energy_per_atom_error.square().sum().item(),
                 "energy_error_count": float(energy_error.numel()),
+                "force_abs_error_sum": torch.abs(force_error).sum().item(),
                 "force_sq_error_sum": force_error.square().sum().item(),
                 "force_error_count": float(force_error.numel()),
             }
@@ -878,7 +1109,10 @@ class PotentialModule(LightningModule):
         counts = {}
         for output in step_outputs:
             for key, value in output.items():
-                value = cls._to_metric_float(value)
+                try:
+                    value = cls._to_metric_float(value)
+                except (TypeError, ValueError):
+                    continue
                 if value != value:
                     continue
                 totals[key] = totals.get(key, 0.0) + value
@@ -939,6 +1173,10 @@ class PotentialModule(LightningModule):
             "force_abs_error_sum",
             "force_sq_error_sum",
             "force_error_count",
+            "struct_uncertainty_max_values",
+            "struct_error_max_values",
+            "struct_uncertainty_mean_values",
+            "struct_error_mean_values",
         )
         return {
             key: value
@@ -984,14 +1222,19 @@ class PotentialModule(LightningModule):
                 committee_force_count,
             )
             if committee_energy_abs is not None:
+                epoch_metrics[f"{prefix}committee-MAE_E_eV"] = committee_energy_abs
                 epoch_metrics[f"{prefix}committee-MAE_E_meV"] = (
                     committee_energy_abs * 1000.0
                 )
             if committee_energy_per_atom_abs is not None:
+                epoch_metrics[f"{prefix}committee-MAE_E_per_atom_eV"] = (
+                    committee_energy_per_atom_abs
+                )
                 epoch_metrics[f"{prefix}committee-MAE_E_per_atom_meV"] = (
                     committee_energy_per_atom_abs * 1000.0
                 )
             if committee_force_abs is not None:
+                epoch_metrics[f"{prefix}committee-MAE_F_eV_A"] = committee_force_abs
                 epoch_metrics[f"{prefix}committee-MAE_F_meV_A"] = (
                     committee_force_abs * 1000.0
                 )
@@ -1007,6 +1250,21 @@ class PotentialModule(LightningModule):
             for head_label in cls._head_metric_labels(step_outputs, prefix):
                 head_energy_count = f"{prefix}{head_label}-energy_error_count"
                 head_force_count = f"{prefix}{head_label}-force_error_count"
+                head_energy_abs = cls._weighted_mean(
+                    step_outputs,
+                    f"{prefix}{head_label}-energy_abs_error_sum",
+                    head_energy_count,
+                )
+                head_energy_per_atom_abs = cls._weighted_mean(
+                    step_outputs,
+                    f"{prefix}{head_label}-energy_per_atom_abs_error_sum",
+                    head_energy_count,
+                )
+                head_force_abs = cls._weighted_mean(
+                    step_outputs,
+                    f"{prefix}{head_label}-force_abs_error_sum",
+                    head_force_count,
+                )
                 head_loss_e = cls._weighted_mean(
                     step_outputs,
                     f"{prefix}{head_label}-energy_sq_error_sum",
@@ -1017,6 +1275,14 @@ class PotentialModule(LightningModule):
                     f"{prefix}{head_label}-force_sq_error_sum",
                     head_force_count,
                 )
+                if head_energy_abs is not None:
+                    epoch_metrics[f"{prefix}{head_label}-MAE_E_eV"] = head_energy_abs
+                if head_energy_per_atom_abs is not None:
+                    epoch_metrics[f"{prefix}{head_label}-MAE_E_per_atom_eV"] = (
+                        head_energy_per_atom_abs
+                    )
+                if head_force_abs is not None:
+                    epoch_metrics[f"{prefix}{head_label}-MAE_F_eV_A"] = head_force_abs
                 if head_loss_e is not None:
                     epoch_metrics[f"{prefix}{head_label}-Loss_E"] = head_loss_e
                 if head_loss_f is not None:
@@ -1033,6 +1299,9 @@ class PotentialModule(LightningModule):
             val_step_outputs,
             energy_weight=self._energy_weight(),
             forces_weight=self._forces_weight(),
+        )
+        val_epoch_metrics.update(
+            self._committee_calibration_epoch_metrics(val_step_outputs)
         )
         if self.trainer.is_global_zero:
             pretty_print(self.current_epoch, val_epoch_metrics, prefix="val")
