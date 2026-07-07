@@ -182,6 +182,8 @@ class PotentialModule(LightningModule):
             committee_size=int(committee_size),
             seed=model_config.get("committee_seed"),
             init_std=model_config.get("committee_init_std"),
+            init_strategy=model_config.get("committee_readout_init", "default"),
+            noise_std=model_config.get("committee_readout_noise_std", 1.0e-3),
         )
         if model_config.get("committee_train_backbone", False):
             unfreeze_backbone_for_committee(potential)

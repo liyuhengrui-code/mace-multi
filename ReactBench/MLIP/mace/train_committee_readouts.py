@@ -125,6 +125,12 @@ def _apply_round_seed_defaults(
     return args
 
 
+def _optional_int(value: str) -> Optional[int]:
+    if value.lower() in {"none", "null"}:
+        return None
+    return int(value)
+
+
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     raw_argv = sys.argv[1:] if argv is None else list(argv)
     parser = argparse.ArgumentParser(description=__doc__)
@@ -138,6 +144,17 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--committee-size", type=int, default=8)
     parser.add_argument("--committee-seed", type=int, default=20260701)
     parser.add_argument("--committee-init-std", type=float, default=None)
+    parser.add_argument(
+        "--committee-readout-init",
+        choices=("default", "copy_original_noise"),
+        default="default",
+        help=(
+            "Committee readout initialization. 'default' preserves the existing "
+            "randomly initialized committee behavior; 'copy_original_noise' "
+            "deep-copies the source readouts and adds Gaussian parameter noise."
+        ),
+    )
+    parser.add_argument("--committee-readout-noise-std", type=float, default=1.0e-3)
     parser.add_argument("--train-backbone", action="store_true")
 
     parser.add_argument("--committee-data-strategy", choices=("bootstrap", "partition"), default="bootstrap")
@@ -176,7 +193,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--max-steps", type=int, default=10000)
     parser.add_argument("--max-epochs", type=int, default=-1)
     parser.add_argument("--val-check-interval", type=float, default=1000)
-    parser.add_argument("--check-val-every-n-epoch", type=int, default=1)
+    parser.add_argument("--check-val-every-n-epoch", type=_optional_int, default=1)
     parser.add_argument("--limit-val-batches", type=int, default=None)
     parser.add_argument("--log-every-n-steps", type=int, default=1)
     parser.add_argument("--num-sanity-val-steps", type=int, default=0)
@@ -217,6 +234,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--smoke-epochs", type=int, default=20)
 
     args = parser.parse_args(raw_argv)
+    if args.committee_readout_noise_std < 0.0:
+        parser.error("--committee-readout-noise-std must be non-negative")
+    if (
+        args.committee_readout_init == "copy_original_noise"
+        and args.committee_init_std is not None
+    ):
+        parser.error(
+            "--committee-init-std cannot be used with "
+            "--committee-readout-init copy_original_noise"
+        )
     args = _apply_round_seed_defaults(args, raw_argv, parser)
     if args.smoke:
         args.max_steps = -1
@@ -237,6 +264,8 @@ def build_configs(args: argparse.Namespace):
         "map_location": "cpu",
         "committee_size": args.committee_size,
         "committee_seed": args.committee_seed,
+        "committee_readout_init": args.committee_readout_init,
+        "committee_readout_noise_std": args.committee_readout_noise_std,
         "committee_train_backbone": args.train_backbone,
     }
     if args.committee_init_std is not None:
@@ -382,6 +411,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     print(f"datadir: {training_config['datadir']}")
     print(f"source_checkpoint_path: {model_config['source_checkpoint_path']}")
     print(f"committee_size: {model_config['committee_size']}")
+    print(f"committee_readout_init: {model_config['committee_readout_init']}")
+    print(f"committee_readout_noise_std: {model_config['committee_readout_noise_std']}")
     print(f"train_backbone: {model_config['committee_train_backbone']}")
     print(f"max_steps: {args.max_steps}")
     print(f"max_epochs: {args.max_epochs}")

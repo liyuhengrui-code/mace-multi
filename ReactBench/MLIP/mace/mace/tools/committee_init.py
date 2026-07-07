@@ -16,6 +16,12 @@ BACKBONE_MODULE_NAMES = (
     "interactions",
     "products",
 )
+COMMITTEE_READOUT_INIT_DEFAULT = "default"
+COMMITTEE_READOUT_INIT_COPY_ORIGINAL_NOISE = "copy_original_noise"
+COMMITTEE_READOUT_INIT_CHOICES = (
+    COMMITTEE_READOUT_INIT_DEFAULT,
+    COMMITTEE_READOUT_INIT_COPY_ORIGINAL_NOISE,
+)
 
 
 def load_source_potential(
@@ -244,12 +250,85 @@ def randomize_module_parameters(
     return module
 
 
+def add_parameter_noise(
+    module: torch.nn.Module,
+    seed: Optional[int] = None,
+    generators_by_device: Optional[Dict[DeviceKey, torch.Generator]] = None,
+    noise_std: float = 1.0e-3,
+) -> torch.nn.Module:
+    if noise_std < 0.0:
+        raise ValueError("noise_std must be non-negative")
+    if seed is not None and generators_by_device is None:
+        generators_by_device = {}
+
+    for parameter in module.parameters():
+        parameter.requires_grad = True
+        if (
+            parameter.numel() == 0
+            or not parameter.is_floating_point()
+            or noise_std == 0.0
+        ):
+            continue
+        generator = None
+        if seed is not None:
+            generator = get_seeded_generator(
+                generators_by_device,
+                seed,
+                parameter.device,
+            )
+        with torch.no_grad():
+            noise = torch.randn(
+                tuple(parameter.shape),
+                device=parameter.device,
+                dtype=parameter.dtype,
+                generator=generator,
+            )
+            parameter.add_(noise * noise_std)
+    return module
+
+
+def create_noisy_copied_readout_stack(
+    source_readouts: torch.nn.ModuleList,
+    seed: Optional[int] = None,
+    generators_by_device: Optional[Dict[DeviceKey, torch.Generator]] = None,
+    noise_std: float = 1.0e-3,
+) -> torch.nn.ModuleList:
+    readout_stack = torch.nn.ModuleList(deepcopy(list(source_readouts)))
+    move_module_like(readout_stack, source_readouts)
+    add_parameter_noise(
+        readout_stack,
+        seed=seed,
+        generators_by_device=generators_by_device,
+        noise_std=noise_std,
+    )
+    return readout_stack
+
+
 def create_readout_stack(
     source_readouts: torch.nn.ModuleList,
     seed: Optional[int] = None,
     generators_by_device: Optional[Dict[DeviceKey, torch.Generator]] = None,
     init_std: Optional[float] = None,
+    init_strategy: str = COMMITTEE_READOUT_INIT_DEFAULT,
+    noise_std: float = 1.0e-3,
 ) -> torch.nn.ModuleList:
+    if init_strategy == COMMITTEE_READOUT_INIT_COPY_ORIGINAL_NOISE:
+        if init_std is not None:
+            raise ValueError(
+                "committee_init_std cannot be used with copy_original_noise"
+            )
+        return create_noisy_copied_readout_stack(
+            source_readouts,
+            seed=seed,
+            generators_by_device=generators_by_device,
+            noise_std=noise_std,
+        )
+    if init_strategy != COMMITTEE_READOUT_INIT_DEFAULT:
+        raise ValueError(
+            "init_strategy must be one of "
+            f"{', '.join(COMMITTEE_READOUT_INIT_CHOICES)}"
+        )
+
     if init_std is None:
         return create_default_initialized_readout_stack(
             source_readouts,
@@ -271,6 +350,8 @@ def create_committee_readouts(
     committee_size: int,
     seed: Optional[int] = None,
     init_std: Optional[float] = None,
+    init_strategy: str = COMMITTEE_READOUT_INIT_DEFAULT,
+    noise_std: float = 1.0e-3,
 ) -> torch.nn.ModuleList:
     if committee_size <= 0:
         raise ValueError("committee_size must be positive")
@@ -281,6 +362,8 @@ def create_committee_readouts(
             seed=None if seed is None else seed + committee_index,
             generators_by_device=None,
             init_std=init_std,
+            init_strategy=init_strategy,
+            noise_std=noise_std,
         )
         for committee_index in range(committee_size)
     )
@@ -291,6 +374,8 @@ def attach_committee_readouts(
     committee_size: int,
     seed: Optional[int] = None,
     init_std: Optional[float] = None,
+    init_strategy: str = COMMITTEE_READOUT_INIT_DEFAULT,
+    noise_std: float = 1.0e-3,
 ) -> torch.nn.Module:
     freeze_module(model)
     model.committee_readouts = create_committee_readouts(
@@ -298,6 +383,8 @@ def attach_committee_readouts(
         committee_size=committee_size,
         seed=seed,
         init_std=init_std,
+        init_strategy=init_strategy,
+        noise_std=noise_std,
     )
     return model
 

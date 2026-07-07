@@ -1,4 +1,6 @@
+import io
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 
 from train_committee_readouts import (
@@ -29,6 +31,8 @@ class TrainCommitteeReadoutsScriptTest(unittest.TestCase):
         self.assertEqual(args.max_steps, 10000)
         self.assertEqual(args.devices, 4)
         self.assertEqual(args.committee_size, 8)
+        self.assertEqual(args.committee_readout_init, "default")
+        self.assertEqual(args.committee_readout_noise_std, 1.0e-3)
         self.assertEqual(args.batch_size, 16)
         self.assertEqual(args.val_check_interval, 1000)
         self.assertEqual(args.max_epochs, -1)
@@ -106,6 +110,10 @@ class TrainCommitteeReadoutsScriptTest(unittest.TestCase):
             "3e-8",
             "--committee-bootstrap-sample-fraction",
             "0.8",
+            "--committee-readout-init",
+            "copy_original_noise",
+            "--committee-readout-noise-std",
+            "0.002",
             "--committee-validation-sample-fraction",
             "0.1",
             "--committee-data-strategy",
@@ -117,6 +125,8 @@ class TrainCommitteeReadoutsScriptTest(unittest.TestCase):
 
         self.assertEqual(model_config["committee_size"], 6)
         self.assertEqual(model_config["committee_seed"], 11)
+        self.assertEqual(model_config["committee_readout_init"], "copy_original_noise")
+        self.assertEqual(model_config["committee_readout_noise_std"], 0.002)
         self.assertTrue(model_config["committee_train_backbone"])
         self.assertEqual(optimizer_config["lr"], 2e-4)
         self.assertEqual(optimizer_config["weight_decay"], 3e-8)
@@ -187,6 +197,19 @@ class TrainCommitteeReadoutsScriptTest(unittest.TestCase):
 
         self.assertEqual(args.check_val_every_n_epoch, 167)
         self.assertEqual(trainer.check_val_every_n_epoch, 167)
+
+    def test_parse_args_rejects_copy_original_noise_with_init_std(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parse_args([
+                "--committee-readout-init",
+                "copy_original_noise",
+                "--committee-init-std",
+                "1.0",
+            ])
+
+    def test_parse_args_rejects_negative_readout_noise_std(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parse_args(["--committee-readout-noise-std", "-0.1"])
 
     def test_build_configs_can_disable_kendall_correlation_metric(self):
         args = parse_args(["--no-committee-correlation-kendall"])

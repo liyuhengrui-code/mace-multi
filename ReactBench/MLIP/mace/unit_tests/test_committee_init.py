@@ -74,6 +74,50 @@ class CommitteeInitTest(unittest.TestCase):
                 )
             )
 
+    def make_simple_readouts(self):
+        readouts = torch.nn.ModuleList([
+            torch.nn.Linear(3, 2),
+            torch.nn.Sequential(
+                torch.nn.Linear(2, 2),
+                torch.nn.SiLU(),
+                torch.nn.Linear(2, 1),
+            ),
+        ])
+        value = 0.0
+        with torch.no_grad():
+            for parameter in readouts.parameters():
+                values = torch.arange(
+                    value,
+                    value + parameter.numel(),
+                    dtype=parameter.dtype,
+                ).reshape_as(parameter)
+                parameter.copy_(values / 100.0)
+                value += parameter.numel()
+        return readouts
+
+    def assert_any_parameter_differs(self, left, right):
+        self.assertTrue(
+            any(
+                not torch.equal(
+                    left_parameter.detach().cpu(),
+                    right_parameter.detach().cpu(),
+                )
+                for left_parameter, right_parameter in zip(
+                    left.parameters(),
+                    right.parameters(),
+                )
+            )
+        )
+
+    def assert_all_parameters_are_close_but_not_equal(self, source, clone):
+        found_difference = False
+        for source_parameter, clone_parameter in zip(source.parameters(), clone.parameters()):
+            delta = (source_parameter.detach() - clone_parameter.detach()).abs()
+            if delta.numel() > 0 and torch.any(delta > 0.0):
+                found_difference = True
+            self.assertLess(float(delta.max().item()), 1.0e-3)
+        self.assertTrue(found_difference)
+
     def assert_trainable_parameters_are_committee_readouts(self, model):
         self.assertEqual(
             count_trainable_parameters(model),
@@ -188,6 +232,66 @@ class CommitteeInitTest(unittest.TestCase):
                                 clone_parameter.detach(),
                             )
                         )
+
+    def test_create_committee_readouts_can_copy_original_readouts_with_seeded_noise(self):
+        source_readouts = self.make_simple_readouts()
+
+        first = create_committee_readouts(
+            source_readouts,
+            committee_size=3,
+            seed=17,
+            init_strategy="copy_original_noise",
+            noise_std=1.0e-6,
+        )
+        second = create_committee_readouts(
+            source_readouts,
+            committee_size=3,
+            seed=17,
+            init_strategy="copy_original_noise",
+            noise_std=1.0e-6,
+        )
+        different_seed = create_committee_readouts(
+            source_readouts,
+            committee_size=3,
+            seed=18,
+            init_strategy="copy_original_noise",
+            noise_std=1.0e-6,
+        )
+
+        self.assert_parameters_equal(first, second)
+        self.assert_any_parameter_differs(first, different_seed)
+        self.assertEqual(len(first), 3)
+        for readout_stack in first:
+            self.assertEqual(len(readout_stack), len(source_readouts))
+            self.assert_all_parameters_are_close_but_not_equal(
+                source_readouts,
+                readout_stack,
+            )
+            for source_readout, cloned_readout in zip(source_readouts, readout_stack):
+                self.assertIs(type(cloned_readout), type(source_readout))
+                self.assertEqual(
+                    set(cloned_readout.state_dict()),
+                    set(source_readout.state_dict()),
+                )
+                for source_parameter, clone_parameter in zip(
+                    source_readout.parameters(),
+                    cloned_readout.parameters(),
+                ):
+                    self.assertTrue(clone_parameter.requires_grad)
+                    self.assertNotEqual(
+                        source_parameter.untyped_storage().data_ptr(),
+                        clone_parameter.untyped_storage().data_ptr(),
+                    )
+        self.assert_any_parameter_differs(first[0], first[1])
+
+    def test_create_committee_readouts_rejects_ambiguous_copy_noise_std_init(self):
+        with self.assertRaisesRegex(ValueError, "committee_init_std"):
+            create_committee_readouts(
+                self.make_simple_readouts(),
+                committee_size=1,
+                init_strategy="copy_original_noise",
+                init_std=1.0,
+            )
 
     @unittest.skipUnless(CKPT_PATH.exists(), "source checkpoint is not available")
     def test_create_committee_readouts_supports_default_initializer(self):
