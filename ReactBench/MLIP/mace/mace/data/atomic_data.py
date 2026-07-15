@@ -42,6 +42,7 @@ class AtomicData(torch_geometric.data.Data):
     forces_weight: torch.Tensor
     stress_weight: torch.Tensor
     virials_weight: torch.Tensor
+    config_type: str
 
     def __init__(
         self,
@@ -63,6 +64,7 @@ class AtomicData(torch_geometric.data.Data):
         virials: Optional[torch.Tensor],  # [1,3,3]
         dipole: Optional[torch.Tensor],  # [, 3]
         charges: Optional[torch.Tensor],  # [n_nodes, ]
+        config_type: Optional[str] = None,
     ):
         # Check shapes
         num_nodes = node_attrs.shape[0]
@@ -106,6 +108,7 @@ class AtomicData(torch_geometric.data.Data):
             "virials": virials,
             "dipole": dipole,
             "charges": charges,
+            "config_type": config_type,
         }
         super().__init__(**data)
 
@@ -224,6 +227,7 @@ class AtomicData(torch_geometric.data.Data):
             virials=virials,
             dipole=dipole,
             charges=charges,
+            config_type=config.config_type,
         )
 
 
@@ -232,10 +236,18 @@ def get_data_loader(
     batch_size: int,
     shuffle=True,
     drop_last=False,
+    num_workers: int = 0,
+    pin_memory: bool = False,
+    persistent_workers: bool = False,
+    sampler=None,
 ) -> torch.utils.data.DataLoader:
     return torch_geometric.dataloader.DataLoader(
         dataset=dataset,
         batch_size=batch_size,
         shuffle=shuffle,
         drop_last=drop_last,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        persistent_workers=persistent_workers and num_workers > 0,
+        sampler=sampler,
     )

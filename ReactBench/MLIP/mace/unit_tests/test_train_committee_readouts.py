@@ -189,6 +189,8 @@ class TrainCommitteeReadoutsScriptTest(unittest.TestCase):
             "1",
             "--max-epochs",
             "200",
+            "--val-check-interval",
+            "1.0",
             "--check-val-every-n-epoch",
             "167",
         ])

@@ -336,6 +336,7 @@ class ScaleShiftMACE(MACE):
         compute_stress: bool = False,
         compute_displacement: bool = False,
         compute_hessian: bool = False,
+        compute_original_force: bool = True,
     ) -> Dict[str, Optional[torch.Tensor]]:
         # Setup
         data["positions"].requires_grad_(True)
@@ -440,7 +441,7 @@ class ScaleShiftMACE(MACE):
             displacement=displacement,
             cell=data["cell"],
             training=(training or compute_committee_force),
-            compute_force=compute_force,
+            compute_force=compute_force and compute_original_force,
             compute_virials=compute_virials,
             compute_stress=compute_stress,
             compute_hessian=compute_hessian,

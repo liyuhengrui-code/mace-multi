@@ -2,7 +2,7 @@ import csv
 import json
 import math
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence
+from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
 import torch
 
@@ -39,6 +39,12 @@ def _graph_reduce_mean(values: torch.Tensor, atom_batch: torch.Tensor, num_graph
     if torch.any(counts == 0):
         raise RuntimeError("each structure must contain at least one atom")
     return sums / counts
+
+
+def _graph_reduce_sum(values: torch.Tensor, atom_batch: torch.Tensor, num_graphs: int) -> torch.Tensor:
+    sums = values.new_zeros(num_graphs)
+    sums.scatter_add_(0, atom_batch, values)
+    return sums
 
 
 def _graph_reduce_max(values: torch.Tensor, atom_batch: torch.Tensor, num_graphs: int) -> torch.Tensor:
@@ -151,6 +157,74 @@ def _original_head_comparison(
     }
 
 
+def _batch_reference(batch, key: str):
+    if batch is None:
+        return None
+    if isinstance(batch, dict):
+        return batch.get(key)
+    return getattr(batch, key, None)
+
+
+def _reference_comparison(
+    uncertainty: Dict[str, torch.Tensor],
+    batch=None,
+) -> Dict[str, torch.Tensor]:
+    reference_energy = _batch_reference(batch, "energy")
+    reference_forces = _batch_reference(batch, "forces")
+    if reference_energy is None or reference_forces is None:
+        return {}
+    energy_mean = uncertainty["energy_mean"]
+    forces_mean = uncertainty["forces_mean"]
+    reference_energy = reference_energy.to(energy_mean.device)
+    reference_forces = reference_forces.to(forces_mean.device)
+    if reference_energy.shape != energy_mean.shape:
+        raise RuntimeError("reference energy shape must match committee energy mean")
+    if reference_forces.shape != forces_mean.shape:
+        raise RuntimeError("reference forces shape must match committee forces mean")
+    num_graphs = energy_mean.numel()
+    atom_batch = _get_atom_batch(
+        batch=batch,
+        num_atoms=forces_mean.shape[0],
+        num_graphs=num_graphs,
+        device=forces_mean.device,
+    )
+    atom_counts = torch.bincount(atom_batch, minlength=num_graphs).to(energy_mean.dtype)
+    energy_error = energy_mean - reference_energy
+    force_error = forces_mean - reference_forces
+    force_abs_error = torch.abs(force_error)
+    atom_force_component_mae = force_abs_error.mean(dim=-1)
+    atom_force_component_mse = force_error.square().mean(dim=-1)
+    force_abs_error_sum = _graph_reduce_sum(
+        force_abs_error.sum(dim=-1), atom_batch, num_graphs
+    )
+    force_sq_error_sum = _graph_reduce_sum(
+        force_error.square().sum(dim=-1), atom_batch, num_graphs
+    )
+    force_component_count = atom_counts * force_error.shape[-1]
+    return {
+        "reference_energy": reference_energy,
+        "committee_energy_error": energy_error,
+        "committee_energy_abs_error": torch.abs(energy_error),
+        "committee_energy_error_per_atom": energy_error / atom_counts,
+        "committee_energy_abs_error_per_atom": torch.abs(energy_error) / atom_counts,
+        "committee_force_abs_error_sum": force_abs_error_sum,
+        "committee_force_sq_error_sum": force_sq_error_sum,
+        "committee_force_component_count": force_component_count,
+        "committee_force_error_mean": _graph_reduce_mean(
+            atom_force_component_mae, atom_batch, num_graphs
+        ),
+        "committee_force_rmse": torch.sqrt(
+            _graph_reduce_mean(atom_force_component_mse, atom_batch, num_graphs)
+        ),
+        "committee_force_error_max": _graph_reduce_max(
+            atom_force_component_mae, atom_batch, num_graphs
+        ),
+        "committee_force_component_error_max": _graph_reduce_max(
+            force_abs_error.max(dim=-1).values, atom_batch, num_graphs
+        ),
+    }
+
+
 def committee_uncertainty_records(
     output: Dict,
     batch=None,
@@ -158,8 +232,10 @@ def committee_uncertainty_records(
 ) -> List[Dict[str, float]]:
     uncertainty = committee_uncertainty_from_output(output, batch)
     original_comparison = _original_head_comparison(output, uncertainty, batch)
+    reference_comparison = _reference_comparison(uncertainty, batch)
     records = []
     num_graphs = uncertainty["energy_std"].numel()
+    committee_energy = output["committee"]["energy"]
     for graph_idx in range(num_graphs):
         record = {
             "structure_index": int(start_index + graph_idx),
@@ -171,6 +247,12 @@ def committee_uncertainty_records(
         }
         for key, values in original_comparison.items():
             record[key] = _tensor_float(values[graph_idx])
+        for key, values in reference_comparison.items():
+            record[key] = _tensor_float(values[graph_idx])
+        for head_idx in range(committee_energy.shape[0]):
+            record[f"committee_energy_head_{head_idx}"] = _tensor_float(
+                committee_energy[head_idx, graph_idx]
+            )
         records.append(record)
     return records
 
@@ -183,6 +265,14 @@ SUMMARY_METRIC_KEYS = (
     "original_committee_energy_delta",
     "original_committee_force_mae",
     "original_committee_force_max_abs",
+    "committee_energy_abs_error",
+    "committee_energy_abs_error_per_atom",
+    "committee_force_abs_error_sum",
+    "committee_force_sq_error_sum",
+    "committee_force_error_mean",
+    "committee_force_rmse",
+    "committee_force_error_max",
+    "committee_force_component_error_max",
 )
 
 
@@ -340,16 +430,27 @@ def score_committee_uncertainty(
     model: torch.nn.Module,
     data_loader: Iterable,
     device: Optional[torch.device] = None,
+    progress_callback: Optional[Callable[[int], None]] = None,
+    forward_kwargs: Optional[Dict] = None,
+    batch_callback: Optional[Callable[[Dict, object, int], None]] = None,
 ) -> List[Dict[str, float]]:
     was_training = model.training
     model.eval()
     records = []
     start_index = 0
+    forward_kwargs = dict(forward_kwargs or {})
     try:
         for batch in data_loader:
             batch = _move_batch_to_device(batch, device)
             with torch.enable_grad():
-                output = model.forward(batch, training=False, compute_force=True)
+                output = model.forward(
+                    batch,
+                    training=False,
+                    compute_force=True,
+                    **forward_kwargs,
+                )
+            if batch_callback is not None:
+                batch_callback(output, batch, start_index)
             batch_records = committee_uncertainty_records(
                 output,
                 batch=batch,
@@ -357,6 +458,8 @@ def score_committee_uncertainty(
             )
             records.extend(batch_records)
             start_index += len(batch_records)
+            if progress_callback is not None:
+                progress_callback(start_index)
     finally:
         model.train(was_training)
     return records

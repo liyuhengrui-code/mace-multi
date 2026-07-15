@@ -136,6 +136,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--datadir", default=str(DEFAULT_DATADIR))
     parser.add_argument("--source-checkpoint-path", default=str(DEFAULT_SOURCE_CHECKPOINT))
+    parser.add_argument("--resume-checkpoint", default=None)
     parser.add_argument("--output-dir", default=str(DEFAULT_OUTPUT_DIR))
     parser.add_argument("--run-name", default="committee-readouts-sample500")
     parser.add_argument("--round-idx", type=int, default=None)
@@ -155,11 +156,15 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument("--committee-readout-noise-std", type=float, default=1.0e-3)
+    parser.add_argument("--reuse-source-committee", action="store_true",
+                        help="Keep the 8 committee readouts stored in the source checkpoint.")
     parser.add_argument("--train-backbone", action="store_true")
 
     parser.add_argument("--committee-data-strategy", choices=("bootstrap", "partition"), default="bootstrap")
     parser.add_argument("--committee-bootstrap-sample-fraction", type=float, default=0.9)
     parser.add_argument("--committee-validation-sample-fraction", type=float, default=0.2)
+    parser.add_argument("--validation-max-samples", type=int, default=None)
+    parser.add_argument("--validation-subsample-seed", type=int, default=20260711)
     parser.add_argument("--committee-batch-schedule", choices=("round_robin", "shuffle"), default="round_robin")
     parser.add_argument(
         "--committee-train-drop-last",
@@ -175,6 +180,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--backbone-lr", type=float, default=None)
+    parser.add_argument("--readout-lr", type=float, default=None)
     parser.add_argument("--energy-weight", type=float, default=1.0)
     parser.add_argument("--forces-weight", type=float, default=25.0)
     parser.add_argument("--weight-decay", type=float, default=1e-8)
@@ -186,6 +193,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--warmup-steps", type=int, default=300)
     parser.add_argument("--min-lr", type=float, default=1e-5)
     parser.add_argument("--clip-grad", action="store_true")
+    parser.add_argument(
+        "--gradient-monitor-interval",
+        type=int,
+        default=50,
+        help=(
+            "Persist total and optimizer-group gradient L2 norms every N "
+            "optimizer steps; use 0 to disable. Non-finite monitored norms "
+            "fail fast."
+        ),
+    )
 
     parser.add_argument("--accelerator", default="gpu")
     parser.add_argument("--devices", type=int, default=4)
@@ -267,6 +284,7 @@ def build_configs(args: argparse.Namespace):
         "committee_readout_init": args.committee_readout_init,
         "committee_readout_noise_std": args.committee_readout_noise_std,
         "committee_train_backbone": args.train_backbone,
+        "reuse_source_committee": args.reuse_source_committee,
     }
     if args.committee_init_std is not None:
         model_config["committee_init_std"] = args.committee_init_std
@@ -275,6 +293,10 @@ def build_configs(args: argparse.Namespace):
         "lr": args.lr,
         "weight_decay": args.weight_decay,
     }
+    if args.backbone_lr is not None:
+        optimizer_config["backbone_lr"] = args.backbone_lr
+    if args.readout_lr is not None:
+        optimizer_config["readout_lr"] = args.readout_lr
 
     lr_schedule_type = None if args.lr_schedule_type == "none" else args.lr_schedule_type
     lr_schedule_config = {}
@@ -296,6 +318,8 @@ def build_configs(args: argparse.Namespace):
         "committee_data_strategy": args.committee_data_strategy,
         "committee_bootstrap_sample_fraction": args.committee_bootstrap_sample_fraction,
         "committee_validation_sample_fraction": args.committee_validation_sample_fraction,
+        "validation_max_samples": args.validation_max_samples,
+        "validation_subsample_seed": args.validation_subsample_seed,
         "committee_batch_schedule": args.committee_batch_schedule,
         "committee_train_drop_last": args.committee_train_drop_last,
         "committee_bootstrap_seed": args.committee_bootstrap_seed,
@@ -305,6 +329,9 @@ def build_configs(args: argparse.Namespace):
     }
     if args.committee_eval_batch_size is not None:
         training_config["committee_eval_bz"] = args.committee_eval_batch_size
+    if args.gradient_monitor_interval < 0:
+        raise ValueError("--gradient-monitor-interval must be non-negative")
+    training_config["gradient_monitor_interval"] = args.gradient_monitor_interval
     return model_config, optimizer_config, training_config
 
 
@@ -381,6 +408,14 @@ def build_trainer(args: argparse.Namespace) -> Trainer:
     if args.accelerator == "gpu" and args.devices and args.devices > 1:
         strategy = DDPStrategy(find_unused_parameters=True)
 
+    val_check_interval = normalize_val_check_interval(args.val_check_interval)
+    check_val_every_n_epoch = args.check_val_every_n_epoch
+    # Lightning interprets an integer val_check_interval within each epoch
+    # unless check_val_every_n_epoch is None. Active-learning rounds can have
+    # very few batches per epoch, so integer intervals must be global steps.
+    if isinstance(val_check_interval, int):
+        check_val_every_n_epoch = None
+
     trainer_kwargs = {
         "accelerator": args.accelerator,
         "devices": args.devices,
@@ -388,8 +423,8 @@ def build_trainer(args: argparse.Namespace) -> Trainer:
         "max_steps": args.max_steps,
         "max_epochs": args.max_epochs,
         "precision": args.precision,
-        "val_check_interval": normalize_val_check_interval(args.val_check_interval),
-        "check_val_every_n_epoch": args.check_val_every_n_epoch,
+        "val_check_interval": val_check_interval,
+        "check_val_every_n_epoch": check_val_every_n_epoch,
         "log_every_n_steps": args.log_every_n_steps,
         "num_sanity_val_steps": args.num_sanity_val_steps,
         "default_root_dir": str(output_dir),
@@ -414,17 +449,21 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     print(f"committee_readout_init: {model_config['committee_readout_init']}")
     print(f"committee_readout_noise_std: {model_config['committee_readout_noise_std']}")
     print(f"train_backbone: {model_config['committee_train_backbone']}")
+    print(f"reuse_source_committee: {model_config['reuse_source_committee']}")
     print(f"max_steps: {args.max_steps}")
     print(f"max_epochs: {args.max_epochs}")
     print(f"check_val_every_n_epoch: {args.check_val_every_n_epoch}")
     print(f"batch_size_per_device: {args.batch_size}")
     print(f"committee_eval_batch_size: {args.committee_eval_batch_size}")
     print(f"lr: {args.lr}")
+    print(f"backbone_lr: {args.backbone_lr}")
+    print(f"readout_lr: {args.readout_lr}")
     print(f"energy_weight: {args.energy_weight}")
     print(f"forces_weight: {args.forces_weight}")
     print(f"lr_schedule_type: {args.lr_schedule_type}")
     print(f"warmup_steps: {args.warmup_steps}")
     print(f"min_lr: {args.min_lr}")
+    print(f"gradient_monitor_interval: {args.gradient_monitor_interval}")
     print(f"devices: {args.devices}")
     print(f"wandb: {args.wandb}")
     print(f"committee_correlation_early_stop: {args.committee_correlation_early_stop}")
@@ -444,7 +483,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             log_freq=args.wandb_gradient_log_freq,
             log_graph=False,
         )
-    trainer.fit(module)
+    trainer.fit(module, ckpt_path=args.resume_checkpoint)
 
 
 if __name__ == "__main__":

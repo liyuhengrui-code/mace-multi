@@ -23,8 +23,10 @@ class FakeCommitteeModel(torch.nn.Module):
     def __init__(self, output):
         super().__init__()
         self.output = output
+        self.last_forward_kwargs = None
 
-    def forward(self, batch, training=False, compute_force=True):
+    def forward(self, batch, training=False, compute_force=True, **kwargs):
+        self.last_forward_kwargs = kwargs
         return self.output
 
 
@@ -119,6 +121,23 @@ class CommitteeUncertaintyTest(unittest.TestCase):
         self.assertAlmostEqual(records[1]["original_committee_force_mae"], 0.5)
         self.assertAlmostEqual(records[0]["original_committee_force_max_abs"], 5.0)
         self.assertAlmostEqual(records[1]["original_committee_force_max_abs"], 1.5)
+
+    def test_uncertainty_records_include_reference_errors_for_correlation(self):
+        batch = self.make_batch()
+        batch["energy"] = torch.tensor([1.0, 8.0])
+        batch["forces"] = torch.zeros((3, 3))
+        records = committee_uncertainty_records(self.make_output(), batch)
+
+        self.assertEqual(records[0]["reference_energy"], 1.0)
+        self.assertAlmostEqual(records[0]["committee_energy_error"], 1.0)
+        self.assertAlmostEqual(records[0]["committee_energy_abs_error_per_atom"], 0.5)
+        self.assertAlmostEqual(records[1]["committee_energy_abs_error_per_atom"], 1.0)
+        self.assertAlmostEqual(
+            records[0]["committee_force_error_mean"], 11.0 / 6.0, places=6
+        )
+        self.assertAlmostEqual(records[0]["committee_force_error_max"], 2.0)
+        self.assertAlmostEqual(records[1]["committee_force_error_mean"], 0.5)
+        self.assertAlmostEqual(records[1]["committee_force_error_max"], 0.5)
 
     def test_write_uncertainty_records_sorts_and_writes_jsonl_and_csv(self):
         records = [
@@ -252,6 +271,27 @@ class CommitteeUncertaintyTest(unittest.TestCase):
         self.assertIn("energy_std", records[0])
         self.assertIn("force_std_max", records[0])
         self.assertIn("uncertainty_score", records[0])
+
+    def test_score_committee_uncertainty_reports_cumulative_progress(self):
+        progress = []
+        records = score_committee_uncertainty(
+            FakeCommitteeModel(self.make_output()),
+            [self.make_batch(), self.make_batch()],
+            progress_callback=progress.append,
+        )
+
+        self.assertEqual(len(records), 4)
+        self.assertEqual(progress, [2, 4])
+
+    def test_score_committee_uncertainty_forwards_optional_model_flags(self):
+        model = FakeCommitteeModel(self.make_output())
+        score_committee_uncertainty(
+            model,
+            [self.make_batch()],
+            forward_kwargs={"compute_original_force": False},
+        )
+
+        self.assertEqual(model.last_forward_kwargs, {"compute_original_force": False})
 
 
 if __name__ == "__main__":
