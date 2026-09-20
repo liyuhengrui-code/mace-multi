@@ -102,3 +102,25 @@ def test_vector_checkpoint_factory_preserves_type_precision_and_vector_use(tmp_p
     assert isinstance(loaded, MACEVectorGET)
     assert next(loaded.parameters()).dtype == torch.float64
     torch.testing.assert_close(loaded.acquisition_features(*inputs()), model.acquisition_features(*inputs()))
+
+
+def test_float64_checkpoint_restores_function_under_default_float32(tmp_path):
+    from experiments.mace_equivariant_representation.vector_get import MACEVectorGET
+    from experiments.mace_equivariant_representation.pipeline import save_get_checkpoint, _load_get_checkpoint
+    from experiments.mace_equivariant_representation.get_encoder import RadialBasis
+    previous = torch.get_default_dtype()
+    config = dict(scalar_dim=5, vector_dim=3, atomic_numbers=(1, 6, 8), hidden_dim=24,
+                  radial_dim=12, num_rbf=32, num_heads=4, num_layers=2, dropout=0.)
+    try:
+        torch.set_default_dtype(torch.float64)
+        model = MACEVectorGET(**config).eval()
+        save_get_checkpoint(tmp_path / "double.pt", model, config)
+        torch.set_default_dtype(torch.float32)
+        loaded, _ = _load_get_checkpoint(tmp_path / "double.pt")
+        original = [m.coefficient for m in model.modules() if isinstance(m, RadialBasis)]
+        restored = [m.coefficient for m in loaded.modules() if isinstance(m, RadialBasis)]
+        assert restored == original
+        torch.testing.assert_close(loaded(*inputs()).configuration_embedding,
+                                   model(*inputs()).configuration_embedding, atol=0, rtol=0)
+    finally:
+        torch.set_default_dtype(previous)

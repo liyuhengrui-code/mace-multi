@@ -29,6 +29,39 @@ def load_training_state(path, expected_pins):
     return state
 
 
+def training_split(cache, manifest, eval_count=512):
+    rows = pd.read_csv(manifest, usecols=["uid", "leakage_group", "parent_aliases", "split"], keep_default_na=False)
+    if tuple(rows.uid) != cache.uids or not rows.split.eq("train").all():
+        raise ValueError("Denoising manifest is not the ordered training pool")
+    training_ids, held_ids = group_split(rows.leakage_group.to_numpy(), seed=42)
+    train_parents = {v for row in rows.iloc[training_ids].parent_aliases for v in row.split("|")}
+    held_parents = {v for row in rows.iloc[held_ids].parent_aliases for v in row.split("|")}
+    if train_parents & held_parents:
+        raise ValueError("Denoising parent groups overlap")
+    return training_ids, np.random.default_rng(43).permutation(held_ids)[:eval_count]
+
+
+def training_protocol(cache, whitener, *, cache_path, whitener_path, mace_checkpoint,
+                      manifest, heldout_count, steps=4000, batch_size=32, eval_every=250, smoke=False):
+    """One source of truth for training AND completed-checkpoint reuse gates."""
+    config = dict(scalar_dim=sum(x.scalars.shape[1] for x in cache.layers),
+                  vector_dim=sum(x.vectors.shape[1] for x in cache.layers),
+                  atomic_numbers=whitener.elements, hidden_dim=128, radial_dim=64,
+                  num_rbf=32, num_heads=4, num_layers=3, cutoff=7., sparse_k=3, dropout=.1,
+                  vector_scale=1.)
+    settings = dict(steps=steps, batch_size=batch_size, eval_count=heldout_count,
+                    eval_every=eval_every, learning_rate=1e-4, minimum_lr=1e-6,
+                    seed=42, sigma_min=.01, sigma_max=1., sigma_levels=50, smoke=smoke)
+    pins = {"input_cache_receipt_sha256": sha256_file(Path(cache_path) / "RECEIPT.json"),
+            "whitener_receipt_sha256": sha256_file(Path(whitener_path) / "RECEIPT.json"),
+            "mace_checkpoint_sha256": sha256_file(mace_checkpoint),
+            "manifest_sha256": sha256_file(manifest), "config": config, "settings": settings,
+            "code": {name: sha256_file(Path(__file__).with_name(name)) for name in
+                     ("train_vector_get.py", "denoising.py", "vector_get.py", "get_encoder.py",
+                      "mace_irreps.py", "irrep_whitening.py", "pipeline.py")}}
+    return json.loads(json.dumps(pins))
+
+
 def make_batch(cache, indices, mace, generator, device, *, sigma_min=.01, sigma_max=1.):
     from mace.tools.torch_geometric.batch import Batch
     counts = np.array([int(cache.ptr[i + 1] - cache.ptr[i]) for i in indices])
@@ -104,33 +137,12 @@ def train(args):
     whitener = load_whitener(args.whitener, cache)
     if sha256_file(args.mace_checkpoint) != cache.receipt["checkpoint_digest"]:
         raise ValueError("GET backbone differs from cache backbone")
-    rows = pd.read_csv(args.manifest, usecols=["uid", "leakage_group", "parent_aliases", "split"], keep_default_na=False)
-    if tuple(rows.uid) != cache.uids or not rows.split.eq("train").all():
-        raise ValueError("Denoising manifest is not the ordered training pool")
-    training_ids, held_ids = group_split(rows.leakage_group.to_numpy(), seed=42)
-    train_parents = {v for row in rows.iloc[training_ids].parent_aliases for v in row.split("|")}
-    held_parents = {v for row in rows.iloc[held_ids].parent_aliases for v in row.split("|")}
-    if train_parents & held_parents:
-        raise ValueError("Denoising parent groups overlap")
-    held_ids = np.random.default_rng(43).permutation(held_ids)[:args.eval_count]
-    config = dict(scalar_dim=sum(x.scalars.shape[1] for x in cache.layers),
-                  vector_dim=sum(x.vectors.shape[1] for x in cache.layers),
-                  atomic_numbers=whitener.elements, hidden_dim=128, radial_dim=64,
-                  num_rbf=32, num_heads=4, num_layers=3, cutoff=7., sparse_k=3, dropout=.1,
-                  vector_scale=1.)
-    settings = dict(steps=args.steps, batch_size=args.batch_size, eval_count=len(held_ids),
-                    eval_every=args.eval_every, learning_rate=1e-4, minimum_lr=1e-6,
-                    seed=42, sigma_min=.01, sigma_max=1., sigma_levels=50, smoke=args.smoke)
-    pins = {"input_cache_receipt_sha256": sha256_file(Path(args.cache) / "RECEIPT.json"),
-            "whitener_receipt_sha256": sha256_file(Path(args.whitener) / "RECEIPT.json"),
-            "mace_checkpoint_sha256": sha256_file(args.mace_checkpoint),
-            "manifest_sha256": sha256_file(args.manifest),
-            "config": config, "settings": settings,
-            "code": {name: sha256_file(Path(__file__).with_name(name)) for name in
-                     ("train_vector_get.py", "denoising.py", "vector_get.py", "get_encoder.py",
-                      "mace_irreps.py", "irrep_whitening.py", "pipeline.py")}}
-    # JSON round-trip avoids tuples changing representation across resume.
-    pins = json.loads(json.dumps(pins))
+    training_ids, held_ids = training_split(cache, args.manifest, args.eval_count)
+    pins = training_protocol(cache, whitener, cache_path=args.cache, whitener_path=args.whitener,
+                             mace_checkpoint=args.mace_checkpoint, manifest=args.manifest,
+                             heldout_count=len(held_ids), steps=args.steps, batch_size=args.batch_size,
+                             eval_every=args.eval_every, smoke=args.smoke)
+    config = pins["config"]
     protocol = output / "PROTOCOL.json"
     if protocol.exists() and json.loads(protocol.read_text()) != pins:
         raise ValueError("Registered GET protocol changed")

@@ -68,6 +68,12 @@ class RadialBasis(nn.Module):
         self.coefficient = -0.5 / float(offset[1] - offset[0]) ** 2
         self.inverse_cutoff = 1.0 / float(cutoff)
 
+    def _load_from_state_dict(self, *args, **kwargs):
+        super()._load_from_state_dict(*args, **kwargs)
+        # This Python constant must reflect the SAVED offsets, not the ambient
+        # construction dtype. It is then functionally bound to the state hash.
+        self.coefficient = -0.5 / float(self.offset[1] - self.offset[0]) ** 2
+
     def forward(self, distance: torch.Tensor) -> torch.Tensor:
         scaled = distance * self.inverse_cutoff
         exponent = 5

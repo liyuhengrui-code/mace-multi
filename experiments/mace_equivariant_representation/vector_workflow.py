@@ -12,7 +12,7 @@ import traceback
 import numpy as np
 import pandas as pd
 
-from .pipeline import _write_json, sha256_file
+from .pipeline import _write_json, sha256_file, load_atomic_cache, load_whitener
 
 
 LEGACY = Path("/mnt/public/lyh/home/workspace/rlyh/model_ini_dorts/experiments/swap_threelevel_maxherding_20260918")
@@ -33,7 +33,7 @@ def nested_indices(pool_keys, increment_keys, prefix, total):
     return result
 
 
-def require_encoder_ready(directory):
+def require_encoder_ready(directory, *, expected_protocol=None):
     directory = Path(directory)
     receipt = json.loads((directory / "COMPLETED.json").read_text())
     quality = json.loads((directory / "QUALITY.json").read_text())
@@ -45,6 +45,8 @@ def require_encoder_ready(directory):
                        ("protocol_sha256", "PROTOCOL.json")):
         if sha256_file(directory / file) != receipt[key]:
             raise ValueError(f"Trained representation artifact changed: {file}")
+    if expected_protocol is not None and json.loads((directory / "PROTOCOL.json").read_text()) != expected_protocol:
+        raise ValueError("Completed GET upstream inputs or training protocol changed")
     return directory / "trained_get.pt"
 
 
@@ -93,14 +95,63 @@ def run_stage(root, legacy, gpu, name, argv):
             raise RuntimeError(f"Stage {name} exited {code}; see {logfile}")
 
 
-def verify_feature_receipt(directory, checkpoint):
+def verify_feature_receipt(directory, checkpoint, *, expected_inputs):
     receipt = json.loads((directory / "RECEIPT.json").read_text())
     if receipt.get("get_checkpoint_sha256") != sha256_file(checkpoint) or receipt.get("mace_vector_channels_used", 0) <= 0:
         raise ValueError("Feature encoder or vector usage changed")
+    if any(receipt.get(key) != value for key, value in expected_inputs.items()):
+        raise ValueError("Feature upstream inputs changed")
     for name, expected in receipt["files"].items():
         if sha256_file(directory / name) != expected:
             raise ValueError(f"Feature artifact changed: {name}")
     return receipt
+
+
+def verify_selection_dependencies(receipt, features, source_checkpoint):
+    expected = {"feature_receipt_sha256": sha256_file(features / "RECEIPT.json"),
+                "acquisition_checkpoint_sha256": sha256_file(source_checkpoint)}
+    if any(receipt.get(key) != value for key, value in expected.items()):
+        raise ValueError("Selection upstream inputs changed")
+
+
+def require_pes_ready(directory, expected_inputs):
+    directory = Path(directory)
+    receipt = json.loads((directory / "COMPLETED.json").read_text())
+    inputs = json.loads((directory / "INPUTS.json").read_text())
+    if inputs != expected_inputs or receipt.get("inputs") != expected_inputs:
+        raise ValueError("Completed PES upstream training inputs changed")
+    checkpoint = directory / "best_ema.model"
+    if not receipt.get("convergence_gate_passed") or receipt.get("model_sha256") != sha256_file(checkpoint):
+        raise ValueError("PES training did not pass the matched completion gate")
+    return checkpoint
+
+
+def pes_input_pins(directory, cfg, legacy):
+    return dict(config_sha256=sha256_file(directory / "config.json"), train_sha256=sha256_file(cfg["train_npz"]),
+                source_sha256=sha256_file(cfg["source"]), code_sha256=sha256_file(legacy.ATOMIC_SOURCE / "train_atomic_af.py"),
+                code_manifest_sha256=sha256_file(legacy.ROOT / "CODE.json"),
+                validation_geometry_sha256=sha256_file(legacy.DATASET / "val/geometry.h5"),
+                validation_oracle_sha256=sha256_file(legacy.DATASET / "val/oracle.h5"))
+
+
+def selector_attempt(directory):
+    """Preserve partial publications, then retry from a clean selector directory."""
+    attempt = Path(directory) / "selector"
+    expected = [attempt / ("manifest" + suffix) for suffix in
+                (".csv", ".centroids.pt", ".optimization.csv", ".summary.json")]
+    if attempt.exists() and any(attempt.iterdir()):
+        complete = all(path.is_file() and path.stat().st_size > 0 for path in expected)
+        if complete:
+            try:
+                complete = isinstance(json.loads(expected[-1].read_text()), dict)
+            except (ValueError, UnicodeError):
+                complete = False
+        if not complete:
+            backup = attempt.with_name(f"selector.interrupted.{time.time_ns()}")
+            attempt.rename(backup)
+            print(f"Preserved incomplete selector attempt at {backup}", flush=True)
+    attempt.mkdir(parents=True, exist_ok=True)
+    return attempt
 
 
 def select(root, legacy, gpu, count, prefix, features, source_checkpoint):
@@ -111,11 +162,12 @@ def select(root, legacy, gpu, count, prefix, features, source_checkpoint):
         raise ValueError("Encoded feature identities differ from training manifest")
     if (directory / "selection/COMPLETED.json").exists():
         selected = legacy.read_selection(directory)
+        verify_selection_dependencies(json.loads((directory / "selection/COMPLETED.json").read_text()),
+                                      features, source_checkpoint)
         if len(selected) != count or not np.array_equal(selected[:len(prefix)], prefix):
             raise ValueError("Resumed nested selection changed")
         return directory, selected
-    attempt = directory / "selector"
-    attempt.mkdir(parents=True, exist_ok=True)
+    attempt = selector_attempt(directory)
     pool = rows[["frame_id", "parent_id", "master_index", "uid"]].rename(columns={"frame_id": "key"})
     pool.to_csv(attempt / "pool.csv", index=False)
     (attempt / "keys.txt").write_text("\n".join(pool.key.astype(str)) + "\n")
@@ -132,8 +184,15 @@ def select(root, legacy, gpu, count, prefix, features, source_checkpoint):
     if not outfile.exists():
         run_stage(root, legacy, gpu, f"activeft_selection_{count}", argv)
     summary = json.loads(outfile.with_suffix(".summary.json").read_text())
-    if summary["features_sha256"] != sha256_file(features / "configuration_features.npy"):
-        raise ValueError("ActiveFT optimized a different feature matrix")
+    expected = dict(features_sha256=sha256_file(features / "configuration_features.npy"),
+                    ordered_keys_sha256=sha256_file(attempt / "keys.txt"),
+                    exclude_manifest_sha256=sha256_file(attempt / "history.csv") if len(prefix) else None,
+                    selector_sha256=sha256_file(legacy.SELECTORS / "run_activeft_selection.py"),
+                    seed=42, steps=100, temperature=.07, learning_rate=.001, balance=1.,
+                    candidate_batch=100000, repulsion_mode="all_centres", nearest_topk=128,
+                    new_selected_count=count - len(prefix), excluded_count=len(prefix))
+    if any(summary.get(key) != value for key, value in expected.items()):
+        raise ValueError("ActiveFT upstream inputs or selection protocol changed")
     selected = nested_indices(pool.key, pd.read_csv(outfile).key, prefix, count)
     legacy.save_selection(directory, rows, selected, {
         "method": "global_mace_vector_get_activeft", "role_tier_stratified": False,
@@ -149,6 +208,8 @@ def run(args):
     root.mkdir(parents=True, exist_ok=True)
     legacy = legacy_runtime()
     legacy.verify_dataset()
+    if sha256_file(legacy.PRIOR) != legacy.PRIOR_SHA:
+        raise ValueError("Fixed acquisition/training prior changed")
     parent_cache = Path(args.initial_cache_root).resolve()
     geometry = legacy.DATASET / "train/geometry.h5"
     manifest = legacy.DATASET / "train/manifest.csv"
@@ -176,15 +237,20 @@ def run(args):
                 expected_pool_sha256=protocol["geometry_sha256"],
                 expected_checkpoint_sha256=sha256_file(source_checkpoint), expected_count=legacy.POOL_COUNT,
                 output=cache, device="cuda:0", batch_size=128, workers=4))
-        raw = json.loads((cache / "raw_cache/RECEIPT.json").read_text())
-        if raw["checkpoint_digest"] != sha256_file(source_checkpoint) or raw["pool_digest"] != protocol["geometry_sha256"]:
-            raise ValueError("Wrong acquisition backbone or training pool")
+        raw = load_atomic_cache(cache / "raw_cache", expected_pool_digest=protocol["geometry_sha256"],
+                                expected_checkpoint_digest=sha256_file(source_checkpoint))
+        whitener = load_whitener(cache / "whitener", raw)
+        from .train_vector_get import training_split, training_protocol
+        _, held_ids = training_split(raw, manifest)
+        expected_get = training_protocol(raw, whitener, cache_path=cache / "raw_cache", whitener_path=cache / "whitener",
+                                        mace_checkpoint=source_checkpoint, manifest=manifest, heldout_count=len(held_ids))
+        del raw, whitener
         get_dir = root / f"get_{count}"
         if not (get_dir / "COMPLETED.json").exists():
             run_stage(root, legacy, args.gpu, f"get_denoising_{count}", command(
                 "train_vector_get", cache=cache / "raw_cache", whitener=cache / "whitener",
                 mace_checkpoint=source_checkpoint, manifest=manifest, output=get_dir, device="cuda:0"))
-        get_checkpoint = require_encoder_ready(get_dir)
+        get_checkpoint = require_encoder_ready(get_dir, expected_protocol=expected_get)
         features = root / f"features_{count}"
         if not (features / "RECEIPT.json").exists():
             run_stage(root, legacy, args.gpu, f"encode_vector_get_{count}",
@@ -192,7 +258,8 @@ def run(args):
                        "--cache", cache / "raw_cache", "--whitener", cache / "whitener",
                        "--get-checkpoint", get_checkpoint, "--output", features,
                        "--chunk-structures", 64, "--device", "cuda:0"])
-        verify_feature_receipt(features, get_checkpoint)
+        verify_feature_receipt(features, get_checkpoint, expected_inputs={key: expected_get[key] for key in
+                               ("input_cache_receipt_sha256", "whitener_receipt_sha256")})
         directory, prefix = select(root, legacy, args.gpu, count, prefix, features, source_checkpoint)
         method = f"mace_vector_get_activeft_{count}"
         legacy.prepare_training(directory, method, count)
@@ -203,10 +270,7 @@ def run(args):
             run_stage(root, legacy, args.gpu, f"mace_smoke_{count}", [*worker, "--smoke"])
         if not (directory / "training/COMPLETED.json").exists():
             run_stage(root, legacy, args.gpu, f"mace_training_{count}", worker)
-        trained = json.loads((directory / "training/COMPLETED.json").read_text())
-        source_checkpoint = directory / "training/best_ema.model"
-        if not trained["convergence_gate_passed"] or trained["model_sha256"] != sha256_file(source_checkpoint):
-            raise ValueError("PES training did not pass the matched completion gate")
+        source_checkpoint = require_pes_ready(directory / "training", pes_input_pins(directory, cfg, legacy))
     legacy.frozen_json(root / "COMPLETED.json", {"passed": True, "budgets": [131, 262], "new_label_jobs": 0})
     _write_json(root / "STATUS.json", {"phase": "complete", "budgets": [131, 262]})
 
