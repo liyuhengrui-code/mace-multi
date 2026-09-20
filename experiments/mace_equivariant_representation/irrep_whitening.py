@@ -140,6 +140,90 @@ class ElementIrrepWhitener:
             absolute_floor=absolute_floor,
         )
 
+    @classmethod
+    def fit_batches(
+        cls,
+        batches,
+        *,
+        pool_digest: str,
+        checkpoint_digest: str,
+        relative_floor: float = 1.0e-8,
+        absolute_floor: float = 1.0e-12,
+    ) -> "ElementIrrepWhitener":
+        """Fit from atom batches using float64 sufficient statistics."""
+
+        if not pool_digest or not checkpoint_digest:
+            raise ValueError("Pool and checkpoint digests are required")
+        if relative_floor <= 0 or absolute_floor <= 0:
+            raise ValueError("Eigenvalue floors must be positive")
+        expected_layout = None
+        accumulators = {}
+        batch_count = 0
+        for layers, numbers in batches:
+            _validate_features(layers, numbers)
+            current_layout = _layout(layers)
+            if expected_layout is None:
+                expected_layout = current_layout
+            elif current_layout != expected_layout:
+                raise ValueError("MACE irrep layout changed between whitening batches")
+            batch_count += 1
+            cpu_numbers = numbers.detach().cpu()
+            for layer_index, item in enumerate(layers):
+                scalar_all = item.scalars.detach().to(device="cpu", dtype=torch.float64)
+                vector_all = item.vectors.detach().to(device="cpu", dtype=torch.float64)
+                for atomic_number_tensor in torch.unique(cpu_numbers, sorted=True):
+                    atomic_number = int(atomic_number_tensor)
+                    mask = cpu_numbers == atomic_number
+                    scalar = scalar_all[mask]
+                    vector = vector_all[mask]
+                    key = (layer_index, atomic_number)
+                    if key not in accumulators:
+                        accumulators[key] = {
+                            "count": 0,
+                            "scalar_sum": torch.zeros(scalar.shape[1], dtype=torch.float64),
+                            "scalar_outer": torch.zeros(
+                                scalar.shape[1], scalar.shape[1], dtype=torch.float64
+                            ),
+                            "vector_outer": torch.zeros(
+                                vector.shape[1], vector.shape[1], dtype=torch.float64
+                            ),
+                        }
+                    accumulator = accumulators[key]
+                    accumulator["count"] += len(scalar)
+                    accumulator["scalar_sum"] += scalar.sum(0)
+                    accumulator["scalar_outer"] += scalar.T @ scalar
+                    accumulator["vector_outer"] += torch.einsum(
+                        "ncm,ndm->cd", vector, vector
+                    )
+        if not batch_count or expected_layout is None:
+            raise ValueError("Cannot fit whitening from an empty batch stream")
+        statistics = {}
+        for key, accumulator in accumulators.items():
+            count = accumulator["count"]
+            mean = accumulator["scalar_sum"] / count
+            scalar_covariance = accumulator["scalar_outer"] / count - torch.outer(
+                mean, mean
+            )
+            vector_covariance = accumulator["vector_outer"] / (3 * count)
+            statistics[key] = _Statistics(
+                count=count,
+                scalar_mean=mean,
+                scalar_whitener=_inverse_sqrt(
+                    scalar_covariance, relative_floor, absolute_floor
+                ),
+                vector_whitener=_inverse_sqrt(
+                    vector_covariance, relative_floor, absolute_floor
+                ),
+            )
+        return cls(
+            statistics=statistics,
+            layout=expected_layout,
+            pool_digest=pool_digest,
+            checkpoint_digest=checkpoint_digest,
+            relative_floor=relative_floor,
+            absolute_floor=absolute_floor,
+        )
+
     @property
     def elements(self) -> Tuple[int, ...]:
         return tuple(sorted({atomic_number for _, atomic_number in self._statistics}))
@@ -242,4 +326,3 @@ class ElementIrrepWhitener:
             relative_floor=float(state["relative_floor"]),
             absolute_floor=float(state["absolute_floor"]),
         )
-
