@@ -132,7 +132,10 @@ def test_streamed_whitener_round_trip_is_locked_to_cache(tmp_path):
 
 
 def test_get_encoding_refuses_untrained_checkpoint_then_writes_ordered_features(tmp_path):
-    from experiments.mace_equivariant_representation.get_encoder import GETConfigurationEncoder
+    from experiments.mace_equivariant_representation.get_encoder import (
+        GETConfigurationEncoder,
+        state_dict_sha256,
+    )
     from experiments.mace_equivariant_representation.pipeline import (
         encode_get,
         fit_whitener,
@@ -161,7 +164,14 @@ def test_get_encoding_refuses_untrained_checkpoint_then_writes_ordered_features(
         encode_get(cache, whitener, untrained, tmp_path / "rejected", chunk_structures=1)
 
     model.mark_trained(
-        {"training_digest": "get-training-sha", "checkpoint_digest": "get-model-sha", "step": 50}
+        {
+            "status": "complete",
+            "objective": "get_paper_denoising",
+            "training_digest": "get-training-sha",
+            "checkpoint_digest": "get-model-sha",
+            "state_dict_sha256": state_dict_sha256(model),
+            "step": 50,
+        }
     )
     trained = tmp_path / "trained.pt"
     save_get_checkpoint(trained, model, config)
@@ -176,4 +186,3 @@ def test_get_encoding_refuses_untrained_checkpoint_then_writes_ordered_features(
     receipt = json.loads((output / "RECEIPT.json").read_text())
     assert receipt["trained_get_provenance"]["step"] == 50
     assert receipt["labels_read"] is False
-

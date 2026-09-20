@@ -6,11 +6,25 @@ with native PyTorch because the frozen MACE environment does not provide
 ``torch_scatter``.
 """
 
+import hashlib
 from dataclasses import dataclass
 from typing import Mapping, Optional, Sequence, Tuple
 
 import torch
 from torch import nn
+
+
+def state_dict_sha256(module: nn.Module) -> str:
+    """Deterministically bind training provenance to every parameter/buffer."""
+
+    digest = hashlib.sha256()
+    for name, value in sorted(module.state_dict().items()):
+        tensor = value.detach().cpu().contiguous()
+        digest.update(name.encode())
+        digest.update(str(tensor.dtype).encode())
+        digest.update(str(tuple(tensor.shape)).encode())
+        digest.update(tensor.numpy().tobytes())
+    return digest.hexdigest()
 
 
 def _scatter_sum(source: torch.Tensor, index: torch.Tensor, size: int) -> torch.Tensor:
@@ -490,6 +504,7 @@ class GETConfigurationEncoder(nn.Module):
             sparse_k=sparse_k,
         )
         self._trained_provenance: Optional[dict] = None
+        self._trained_versions: Optional[dict] = None
 
     def _validate(
         self,
@@ -550,19 +565,37 @@ class GETConfigurationEncoder(nn.Module):
         return GETOutput(hidden, coordinates[:, 0], configuration)
 
     def mark_trained(self, provenance: Mapping) -> None:
-        required = ("training_digest", "checkpoint_digest", "step")
+        required = (
+            "status",
+            "objective",
+            "training_digest",
+            "checkpoint_digest",
+            "state_dict_sha256",
+            "step",
+        )
         if any(key not in provenance for key in required):
             raise ValueError(f"Trained GET provenance requires {required}")
+        if provenance["status"] != "complete" or not str(provenance["objective"]):
+            raise ValueError("GET training provenance must declare a completed objective")
         if not str(provenance["training_digest"]) or not str(
             provenance["checkpoint_digest"]
         ):
             raise ValueError("Trained GET provenance digest cannot be empty")
         if int(provenance["step"]) <= 0:
             raise ValueError("Trained GET provenance step must be positive")
+        actual_state_digest = state_dict_sha256(self)
+        if str(provenance["state_dict_sha256"]) != actual_state_digest:
+            raise ValueError("GET training provenance state_dict_sha256 does not match weights")
         self._trained_provenance = {
+            "status": "complete",
+            "objective": str(provenance["objective"]),
             "training_digest": str(provenance["training_digest"]),
             "checkpoint_digest": str(provenance["checkpoint_digest"]),
+            "state_dict_sha256": actual_state_digest,
             "step": int(provenance["step"]),
+        }
+        self._trained_versions = {
+            name: value._version for name, value in self.state_dict().items()
         }
 
     @property
@@ -578,6 +611,10 @@ class GETConfigurationEncoder(nn.Module):
     ) -> torch.Tensor:
         if self._trained_provenance is None:
             raise RuntimeError("Refusing acquisition features from an untrained GET encoder")
+        current_versions = {
+            name: value._version for name, value in self.state_dict().items()
+        }
+        if current_versions != self._trained_versions:
+            raise RuntimeError("GET weights changed after their training provenance was bound")
         with torch.no_grad():
             return self(scalar, numbers, positions, batch).configuration_embedding.detach()
-

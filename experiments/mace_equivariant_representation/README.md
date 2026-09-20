@@ -43,7 +43,8 @@ python -m experiments.mace_equivariant_representation.pipeline encode-get \
   --get-checkpoint /path/to/trained_get.pt --output /path/to/get_features
 ```
 
-Every cache and transform records SHA256 digests.  A changed input, non-train
-split, label read, validation/test dependency, unknown element, untrained GET,
-or unpaired LACL input is rejected rather than silently downgraded.
-
+Every cache and transform records SHA256 digests.  GET training provenance is
+also bound to the deterministic SHA256 of every parameter and buffer; changing
+the weights invalidates acquisition.  A changed input, non-train split, label
+read, validation/test dependency, unknown element, untrained GET, or unpaired
+LACL input is rejected rather than silently downgraded.

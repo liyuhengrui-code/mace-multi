@@ -116,6 +116,8 @@ def test_batched_graphs_are_isolated():
 
 
 def test_acquisition_features_require_trained_provenance():
+    from experiments.mace_equivariant_representation.get_encoder import state_dict_sha256
+
     model = encoder()
     inputs = example()
     with pytest.raises(RuntimeError, match="untrained GET"):
@@ -123,17 +125,34 @@ def test_acquisition_features_require_trained_provenance():
     with pytest.raises(ValueError, match="digest"):
         model.mark_trained({"training_digest": ""})
 
-    model.mark_trained(
-        {
-            "training_digest": "train-sha",
-            "checkpoint_digest": "get-sha",
-            "step": 1200,
-        }
-    )
+    with pytest.raises(ValueError, match="state_dict_sha256"):
+        model.mark_trained(
+            {
+                "status": "complete",
+                "objective": "get_paper_denoising",
+                "training_digest": "train-sha",
+                "checkpoint_digest": "get-sha",
+                "step": 1200,
+            }
+        )
+    provenance = {
+        "status": "complete",
+        "objective": "get_paper_denoising",
+        "training_digest": "train-sha",
+        "checkpoint_digest": "get-sha",
+        "state_dict_sha256": state_dict_sha256(model),
+        "step": 1200,
+    }
+    model.mark_trained(provenance)
     expected = model(*inputs).configuration_embedding
     actual = model.acquisition_features(*inputs)
     torch.testing.assert_close(actual, expected)
     assert not actual.requires_grad
+
+    with torch.no_grad():
+        next(model.parameters()).add_(1.0)
+    with pytest.raises(RuntimeError, match="weights changed"):
+        model.acquisition_features(*inputs)
 
 
 def test_rejects_unknown_elements_and_noncontiguous_batch_ids():
@@ -145,4 +164,3 @@ def test_rejects_unknown_elements_and_noncontiguous_batch_ids():
         model(scalar, changed, positions, batch)
     with pytest.raises(ValueError, match="contiguous"):
         model(scalar, numbers, positions, batch + 1)
-

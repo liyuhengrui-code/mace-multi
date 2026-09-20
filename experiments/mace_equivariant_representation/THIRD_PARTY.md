@@ -35,8 +35,8 @@ rotation-dependent structure vector.
 
 ## LACL
 
-- Paper: Park et al., *Low-resource molecular property prediction using
-  geometry-aware pretraining*, Nature Computational Science 2023.
+- Paper: Park et al., *Deep contrastive learning of molecular conformation for
+  efficient property prediction*, Nature Computational Science 2023.
 - Official repository: <https://github.com/parkyjmit/LACL>
 - Audited upstream revision: `6e996e84b8bbb03a3f2cebe9a1abaaefe0940166`
 - Upstream license: MIT, copyright 2023 parkyjmit.
