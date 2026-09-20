@@ -3,7 +3,7 @@
 import copy
 import math
 from dataclasses import dataclass
-from typing import Mapping, Sequence, Tuple
+from typing import Mapping, Optional, Sequence, Tuple
 
 import torch
 import torch.nn.functional as functional
@@ -163,6 +163,7 @@ class LACLAlignment(nn.Module):
         predictor_dim: int = 256,
         ema_decay: float = 0.99,
         total_steps: int = 1,
+        input_provenance: Optional[Mapping] = None,
     ) -> None:
         super().__init__()
         if embedding_dim <= 0 or predictor_dim <= 0:
@@ -181,6 +182,22 @@ class LACLAlignment(nn.Module):
                 nn.init.xavier_uniform_(module.weight)
                 nn.init.constant_(module.bias, 0.01)
         self.ema = CosineEMA(ema_decay, total_steps)
+        self.input_provenance = dict(input_provenance or {})
+
+    def get_extra_state(self) -> dict:
+        return {"ema_step": self.ema.step, "ema_decay": self.ema.decay,
+                "ema_total_steps": self.ema.total_steps,
+                "input_provenance": dict(self.input_provenance)}
+
+    def set_extra_state(self, state: dict) -> None:
+        if state["input_provenance"] != self.input_provenance:
+            raise ValueError("LACL input provenance changed")
+        if state["ema_decay"] != self.ema.decay or state["ema_total_steps"] != self.ema.total_steps:
+            raise ValueError("LACL EMA schedule changed")
+        step = int(state["ema_step"])
+        if not 0 <= step <= self.ema.total_steps + 1:
+            raise ValueError("Invalid LACL EMA step")
+        self.ema.step = step
 
     @staticmethod
     def _embedding(output) -> torch.Tensor:

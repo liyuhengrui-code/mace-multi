@@ -122,3 +122,23 @@ def test_pair_audit_requires_different_declared_domains():
     rows = [{"pair_id": "a", "domain": "dft", "atom_ids": [0], "atomic_numbers": [6]}]
     with pytest.raises(ValueError, match="different geometry domains"):
         audit_geometry_pairs(rows, rows)
+
+
+def test_lacl_resume_preserves_ema_schedule():
+    from experiments.mace_equivariant_representation.lacl_alignment import LACLAlignment
+    model = LACLAlignment(nn.Linear(3, 3), 3, 4, total_steps=10)
+    model.update_target()
+    restored = LACLAlignment(nn.Linear(3, 3), 3, 4, total_steps=10)
+    restored.load_state_dict(model.state_dict())
+    assert restored.ema.step == 1
+    assert restored.update_target() == model.update_target()
+
+
+def test_lacl_resume_rejects_changed_input_provenance():
+    from experiments.mace_equivariant_representation.lacl_alignment import LACLAlignment
+    model = LACLAlignment(nn.Linear(3, 3), 3, 4, total_steps=10,
+                          input_provenance={"pool_digest": "a", "checkpoint_digest": "m"})
+    restored = LACLAlignment(nn.Linear(3, 3), 3, 4, total_steps=10,
+                             input_provenance={"pool_digest": "b", "checkpoint_digest": "m"})
+    with pytest.raises(ValueError, match="provenance"):
+        restored.load_state_dict(model.state_dict())

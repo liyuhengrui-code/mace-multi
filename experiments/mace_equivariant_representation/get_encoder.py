@@ -14,6 +14,11 @@ import torch
 from torch import nn
 
 
+def _distance(value: torch.Tensor) -> torch.Tensor:
+    """Rotation-invariant norm with finite higher derivatives at self edges."""
+    return value.square().sum(dim=-1).clamp_min(1.0e-20).sqrt()
+
+
 def state_dict_sha256(module: nn.Module) -> str:
     """Deterministically bind training provenance to every parameter/buffer."""
 
@@ -113,7 +118,10 @@ def _unit_edges_from_block_edges(
                 distances = torch.linalg.vector_norm(
                     coordinates[source_atom].unsqueeze(0) - coordinates[target_atoms], dim=-1
                 ).sum(-1)
-                selected_targets = target_atoms[torch.topk(distances, sparse_k, largest=False).indices]
+                boundary = torch.kthvalue(distances, sparse_k).values
+                tolerance = 32 * torch.finfo(distances.dtype).eps * boundary.abs().clamp_min(1)
+                # Retain every boundary tie; atom indices must not decide geometry.
+                selected_targets = target_atoms[distances <= boundary + tolerance]
             rows.append(source_atom.repeat(len(selected_targets)))
             cols.append(selected_targets)
             edge_ids.append(
@@ -212,7 +220,7 @@ class GETLayer(nn.Module):
         query = query_key[..., 0::2][unit_edges.row]
         key = query_key[..., 1::2][unit_edges.col]
         delta = coordinates[unit_edges.row] - coordinates[unit_edges.col]
-        distance = torch.linalg.vector_norm(delta, dim=-1)
+        distance = _distance(delta)
         radial = self.radial_basis(distance)
         radial = radial.reshape(len(radial), self.num_channels, heads, -1)
         radial = radial.transpose(1, 2).reshape(len(radial), heads, -1)
@@ -316,7 +324,7 @@ class EquivariantFFN(nn.Module):
         block_count = int(block_id.max()) + 1
         coordinate_center = _scatter_mean(coordinates, block_id, block_count)[block_id]
         offset = coordinates - coordinate_center
-        distance = torch.linalg.vector_norm(offset, dim=-1)
+        distance = _distance(offset)
         radial = self.radial_basis(distance).reshape(len(hidden), -1)
         hidden_center = _scatter_mean(hidden, block_id, block_count)[block_id]
         inputs = torch.cat((hidden, hidden_center, radial), dim=-1)
@@ -357,7 +365,7 @@ class EquivariantLayerNorm(nn.Module):
             centered.new_ones((len(centered), 1, 1)), graph, graph_count
         )
         standard_deviation = torch.sqrt(
-            (sum_square / (atom_count * 3).clamp_min(1)).clamp_min(1.0e-12)
+            (sum_square / ((atom_count * 3 - 1).clamp_min(1) + 1.0e-6)).clamp_min(1.0e-12)
         )
         rescale = self.sigma / standard_deviation
         coordinates = center[graph] + centered * rescale[graph]
@@ -594,6 +602,9 @@ class GETConfigurationEncoder(nn.Module):
             "state_dict_sha256": actual_state_digest,
             "step": int(provenance["step"]),
         }
+        for key in ("input_cache_receipt_sha256", "whitener_receipt_sha256"):
+            if key in provenance:
+                self._trained_provenance[key] = str(provenance[key])
         self._trained_versions = {
             name: value._version for name, value in self.state_dict().items()
         }

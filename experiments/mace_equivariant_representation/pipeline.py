@@ -341,6 +341,13 @@ def encode_get(
     model, payload = _load_get_checkpoint(get_checkpoint)
     if model.trained_provenance is None:
         raise RuntimeError("Refusing encoding with an untrained GET checkpoint")
+    expected_inputs = {
+        "input_cache_receipt_sha256": sha256_file(cache.path / "RECEIPT.json"),
+        "whitener_receipt_sha256": sha256_file(Path(whitener_path) / "RECEIPT.json"),
+    }
+    for name, expected in expected_inputs.items():
+        if model.trained_provenance.get(name) != expected:
+            raise ValueError(f"GET training input provenance changed or missing: {name}")
     scalar_dim = sum(layer.scalars.shape[1] for layer in cache.layers)
     if int(payload["config"]["scalar_dim"]) != scalar_dim:
         raise ValueError("GET scalar input dimension disagrees with MACE cache")

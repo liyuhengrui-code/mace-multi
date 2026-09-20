@@ -164,3 +164,37 @@ def test_rejects_unknown_elements_and_noncontiguous_batch_ids():
         model(scalar, changed, positions, batch)
     with pytest.raises(ValueError, match="contiguous"):
         model(scalar, numbers, positions, batch + 1)
+
+
+def test_energy_gradient_denoising_has_finite_second_derivatives():
+    model = encoder().double()
+    scalar, numbers, positions, batch = example()
+    positions = positions.double().requires_grad_(True)
+    energy = model(scalar.double(), numbers, positions, batch).configuration_embedding[:, 0].sum()
+    score = -torch.autograd.grad(energy, positions, create_graph=True)[0]
+    score.square().sum().backward()
+    gradients = [p.grad for p in model.parameters() if p.grad is not None]
+    assert gradients and all(torch.isfinite(g).all() for g in gradients)
+
+
+def test_sparse_boundary_ties_do_not_depend_on_atom_order():
+    model = encoder().double()
+    scalar = torch.arange(25, dtype=torch.float64).reshape(5, 5) / 25
+    positions = torch.tensor([[0., 0., 0.], [1., 0., 0.], [-1., 0., 0.],
+                              [0., 1., 0.], [0., -1., 0.]], dtype=torch.float64)
+    numbers = torch.tensor([1, 6, 8, 1, 6])
+    batch = torch.zeros(5, dtype=torch.long)
+    reference = model(scalar, numbers, positions, batch).configuration_embedding
+    permutation = torch.tensor([0, 4, 2, 1, 3])
+    result = model(scalar[permutation], numbers[permutation], positions[permutation], batch)
+    torch.testing.assert_close(result.configuration_embedding, reference, atol=1e-10, rtol=1e-10)
+
+
+def test_layer_norm_matches_official_unbiased_axis_standard_deviation():
+    from experiments.mace_equivariant_representation.get_encoder import EquivariantLayerNorm
+    layer = EquivariantLayerNorm(6, 1, 6, 7.).double()
+    positions = torch.tensor([[[1., 0., 0.]], [[-1., 0., 0.]], [[0., 0., 0.]]], dtype=torch.float64)
+    _, _, scale = layer(torch.zeros(3, 6, dtype=torch.float64), positions,
+                         torch.zeros(3, dtype=torch.long), torch.zeros(1, dtype=torch.long))
+    # Nine centered axes, sum of squares=2, unbiased variance=2/(9-1).
+    torch.testing.assert_close(scale, torch.full_like(scale, 2.), atol=1e-6, rtol=1e-6)

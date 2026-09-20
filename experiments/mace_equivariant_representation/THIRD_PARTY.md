@@ -19,7 +19,13 @@
 The frozen MACE Python environment lacks `torch_scatter`.  The implementation
 therefore uses native `index_add_` and `scatter_reduce_` implementations of
 sum, mean, and grouped softmax.  This is a reduction-backend substitution, not
-an architectural change.
+an architectural change for ordinary reductions. Equivariant LayerNorm uses
+the upstream unbiased axis variance and its `1e-6` denominator stabilization.
+Two numerical safety adaptations are explicit: Euclidean norms floor their
+squared length at `1e-20` to permit energy-gradient denoising at self edges;
+sparse neighborhoods include every distance-boundary tie (within roundoff)
+to avoid atom-index-dependent selections. These are not claimed as unmodified
+upstream behavior. A tiny `1e-12` variance floor also handles degenerate sets.
 
 For SWAP small molecules, one molecular configuration is one geometric atom
 set.  Its single block has a self edge, so atom attention is active and the

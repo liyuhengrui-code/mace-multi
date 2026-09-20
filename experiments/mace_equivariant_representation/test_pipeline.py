@@ -140,6 +140,7 @@ def test_get_encoding_refuses_untrained_checkpoint_then_writes_ordered_features(
         encode_get,
         fit_whitener,
         save_get_checkpoint,
+        sha256_file,
     )
 
     cache = tmp_path / "cache"
@@ -169,6 +170,8 @@ def test_get_encoding_refuses_untrained_checkpoint_then_writes_ordered_features(
             "objective": "get_paper_denoising",
             "training_digest": "get-training-sha",
             "checkpoint_digest": "get-model-sha",
+            "input_cache_receipt_sha256": sha256_file(cache / "RECEIPT.json"),
+            "whitener_receipt_sha256": sha256_file(whitener / "RECEIPT.json"),
             "state_dict_sha256": state_dict_sha256(model),
             "step": 50,
         }
@@ -186,3 +189,11 @@ def test_get_encoding_refuses_untrained_checkpoint_then_writes_ordered_features(
     receipt = json.loads((output / "RECEIPT.json").read_text())
     assert receipt["trained_get_provenance"]["step"] == 50
     assert receipt["labels_read"] is False
+
+    for field in ("input_cache_receipt_sha256", "whitener_receipt_sha256"):
+        changed = torch.load(trained)
+        changed["trained_provenance"][field] = "different-input"
+        bad_path = tmp_path / f"bad_{field}.pt"
+        torch.save(changed, bad_path)
+        with pytest.raises(ValueError, match="provenance"):
+            encode_get(cache, whitener, bad_path, tmp_path / field, chunk_structures=1)

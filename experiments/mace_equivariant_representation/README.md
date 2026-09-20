@@ -1,7 +1,8 @@
 # MACE equivariant selection representation
 
-This experiment replaces the previous scalar-only/max-RBF selection
-fingerprint with an auditable representation stack:
+This experimental scaffold prepares an alternative to the previous
+scalar-only/max-RBF selection fingerprint. It is **not yet a trained
+representation or a completed ActiveFT/MACE experiment**:
 
 1. use the existing DORTS-trained MACE as the only atomistic backbone;
 2. split every returned interaction layer by its recorded e3nn irreps;
@@ -15,6 +16,19 @@ fingerprint with an auditable representation stack:
 
 The current checkpoint has `128x0e+128x1o` in interaction layer 0 and
 `128x0e` in layer 1.  No persistent `l=2` feature is synthesized.
+
+The GET configuration branch currently consumes scalars and coordinates only.
+Vector extraction/whitening does not mean that vectors participate in
+acquisition. There is no GET denoising trainer or validated LACL training
+experiment in this PR yet. LACL checkpoint resumption preserves its EMA
+schedule and rejects changes to explicitly configured input provenance;
+callers must supply the actual pool/checkpoint provenance for production use.
+
+`extract_cache` now runs full-pool geometry-only extraction, real-geometry
+rotation/permutation checks, and whitener fitting. It deliberately stops
+after those stages; it does not silently start an unvalidated encoder.
+The requested downstream budgets are 131 and 262 structures, batch size 8.
+Large caches, labels and model checkpoints are not tracked by Git.
 
 ## Commands
 
@@ -43,7 +57,8 @@ python -m experiments.mace_equivariant_representation.pipeline encode-get \
   --get-checkpoint /path/to/trained_get.pt --output /path/to/get_features
 ```
 
-Every cache and transform records SHA256 digests.  GET training provenance is
+Every cache and transform records SHA256 digests. GET acquisition requires
+matching input-cache and whitener-receipt hashes. GET training provenance is
 also bound to the deterministic SHA256 of every parameter and buffer; changing
 the weights invalidates acquisition.  A changed input, non-train split, label
 read, validation/test dependency, unknown element, untrained GET, or unpaired
