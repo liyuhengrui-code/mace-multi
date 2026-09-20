@@ -437,7 +437,7 @@ class GETCore(nn.Module):
         unit_edges = _unit_edges_from_block_edges(
             block_id, block_edges, coordinates, self.sparse_k
         )
-        graph_count = len(batch_id)
+        graph_count = int(batch_id.max()) + 1
         accumulated_scale = coordinates.new_ones(
             (graph_count, coordinates.shape[1], 1)
         )
@@ -470,6 +470,8 @@ class GETOutput:
     atom_hidden: torch.Tensor
     coordinates: torch.Tensor
     configuration_embedding: torch.Tensor
+    block_hidden: Optional[torch.Tensor] = None
+    block_batch: Optional[torch.Tensor] = None
 
 
 class GETConfigurationEncoder(nn.Module):
@@ -488,6 +490,7 @@ class GETConfigurationEncoder(nn.Module):
         cutoff: float = 7.0,
         sparse_k: Optional[int] = 3,
         dropout: float = 0.1,
+        coordinate_channels: int = 1,
     ) -> None:
         super().__init__()
         elements = tuple(sorted(map(int, atomic_numbers)))
@@ -502,7 +505,7 @@ class GETConfigurationEncoder(nn.Module):
         self.core = GETCore(
             hidden_dim=hidden_dim,
             radial_dim=radial_dim,
-            num_channels=1,
+            num_channels=coordinate_channels,
             num_rbf=num_rbf,
             num_heads=num_heads,
             edge_dim=radial_dim,
@@ -619,6 +622,7 @@ class GETConfigurationEncoder(nn.Module):
         numbers: torch.Tensor,
         positions: torch.Tensor,
         batch: torch.Tensor,
+        vectors: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if self._trained_provenance is None:
             raise RuntimeError("Refusing acquisition features from an untrained GET encoder")
@@ -628,4 +632,7 @@ class GETConfigurationEncoder(nn.Module):
         if current_versions != self._trained_versions:
             raise RuntimeError("GET weights changed after their training provenance was bound")
         with torch.no_grad():
-            return self(scalar, numbers, positions, batch).configuration_embedding.detach()
+            args = (scalar, numbers, positions, batch)
+            if vectors is not None:
+                args += (vectors,)
+            return self(*args).configuration_embedding.detach()

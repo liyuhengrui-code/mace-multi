@@ -307,6 +307,7 @@ def save_get_checkpoint(path, model: GETConfigurationEncoder, config: dict) -> P
         {
             "schema": SCHEMA,
             "kind": "trained_get_encoder",
+            "encoder_class": type(model).__name__,
             "config": dict(config),
             "state_dict": model.state_dict(),
             "trained_provenance": model.trained_provenance,
@@ -315,11 +316,20 @@ def save_get_checkpoint(path, model: GETConfigurationEncoder, config: dict) -> P
     return path
 
 
-def _load_get_checkpoint(path) -> Tuple[GETConfigurationEncoder, dict]:
+def _load_get_checkpoint(path, device="cpu") -> Tuple[GETConfigurationEncoder, dict]:
     payload = torch.load(path, map_location="cpu")
     if payload.get("schema") != SCHEMA or payload.get("kind") != "trained_get_encoder":
         raise ValueError("Unknown GET checkpoint schema")
-    model = GETConfigurationEncoder(**payload["config"])
+    encoder_class = payload.get("encoder_class", "GETConfigurationEncoder")
+    if encoder_class == "GETConfigurationEncoder":
+        constructor = GETConfigurationEncoder
+    elif encoder_class == "MACEVectorGET":
+        from .vector_get import MACEVectorGET
+        constructor = MACEVectorGET
+    else:
+        raise ValueError(f"Unknown GET encoder class: {encoder_class}")
+    dtype = next(value.dtype for value in payload["state_dict"].values() if value.is_floating_point())
+    model = constructor(**payload["config"]).to(device=device, dtype=dtype)
     model.load_state_dict(payload["state_dict"])
     if payload.get("trained_provenance") is not None:
         model.mark_trained(payload["trained_provenance"])
@@ -333,12 +343,13 @@ def encode_get(
     output,
     *,
     chunk_structures: int = 256,
+    device: str = "cpu",
 ) -> Path:
     if chunk_structures <= 0:
         raise ValueError("chunk_structures must be positive")
     cache = load_atomic_cache(cache_path)
     whitener = load_whitener(whitener_path, cache)
-    model, payload = _load_get_checkpoint(get_checkpoint)
+    model, payload = _load_get_checkpoint(get_checkpoint, device=device)
     if model.trained_provenance is None:
         raise RuntimeError("Refusing encoding with an untrained GET checkpoint")
     expected_inputs = {
@@ -360,17 +371,21 @@ def encode_get(
         layers = cache.torch_layers(atom_start, atom_stop)
         numbers = cache.torch_numbers(atom_start, atom_stop)
         transformed = whitener.transform(layers, numbers)
-        scalar = torch.cat([item.scalars for item in transformed], dim=1).to(dtype)
+        scalar = torch.cat([item.scalars for item in transformed], dim=1).to(device=device, dtype=dtype)
         positions = torch.as_tensor(
-            np.array(cache.positions[atom_start:atom_stop], copy=True), dtype=dtype
+            np.array(cache.positions[atom_start:atom_stop], copy=True), dtype=dtype, device=device
         )
         counts = torch.as_tensor(
             np.diff(np.asarray(cache.ptr[structure_start : structure_stop + 1])),
             dtype=torch.long,
         )
-        batch = torch.repeat_interleave(torch.arange(len(counts)), counts)
+        batch = torch.repeat_interleave(torch.arange(len(counts)), counts).to(device)
+        numbers = numbers.to(device)
+        vectors = None
+        if payload.get("encoder_class") == "MACEVectorGET":
+            vectors = torch.cat([item.vectors for item in transformed], dim=1).to(device=device, dtype=dtype)
         features.append(
-            model.acquisition_features(scalar, numbers, positions, batch).cpu().numpy()
+            model.acquisition_features(scalar, numbers, positions, batch, vectors).cpu().numpy()
         )
     configuration_features = np.concatenate(features).astype(np.float32, copy=False)
     if len(configuration_features) != len(cache.uids) or not np.isfinite(
@@ -391,6 +406,8 @@ def encode_get(
         "get_checkpoint_sha256": sha256_file(get_checkpoint),
         "trained_get_provenance": model.trained_provenance,
         "shape": list(configuration_features.shape),
+        "encoder_class": type(model).__name__,
+        "mace_vector_channels_used": int(getattr(model, "vector_dim", 0)),
         "files": {
             "configuration_features.npy": sha256_file(output / "configuration_features.npy"),
             "uids.npy": sha256_file(output / "uids.npy"),
@@ -444,6 +461,7 @@ def main(argv=None) -> None:
     encode.add_argument("--get-checkpoint", required=True)
     encode.add_argument("--output", required=True)
     encode.add_argument("--chunk-structures", type=int, default=256)
+    encode.add_argument("--device", default="cpu")
     audit = commands.add_parser("audit-lacl-pairs")
     audit.add_argument("--source-jsonl", required=True)
     audit.add_argument("--target-jsonl", required=True)
@@ -460,6 +478,7 @@ def main(argv=None) -> None:
             args.get_checkpoint,
             args.output,
             chunk_structures=args.chunk_structures,
+            device=args.device,
         )
     elif args.command == "audit-lacl-pairs":
         receipt = audit_geometry_pairs(
