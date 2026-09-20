@@ -126,4 +126,3 @@ No untrained random GET embedding may be used for acquisition.
 6. LACL implements symmetric normalized cross-view loss and stop-gradient EMA.
 7. The pipeline refuses validation/test statistics, unseen elements,
    incompatible irreps, untrained GET acquisition, and unpaired LACL data.
-

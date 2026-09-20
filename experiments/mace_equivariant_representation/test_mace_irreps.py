@@ -55,4 +55,3 @@ def test_rejects_nonfinite_node_features():
     features[0, 0] = torch.nan
     with pytest.raises(ValueError, match="non-finite"):
         split_node_irreps(fake_model("1x0e + 1x1o"), features)
-

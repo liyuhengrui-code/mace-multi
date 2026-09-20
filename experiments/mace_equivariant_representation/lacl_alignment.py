@@ -223,4 +223,3 @@ class LACLAlignment(nn.Module):
 
     def update_target(self) -> float:
         return self.ema.update_module(self.target_encoder, self.online_encoder)
-

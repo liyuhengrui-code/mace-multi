@@ -118,4 +118,3 @@
 - [ ] Run `inspect-model` on the real checkpoint and save an audit receipt showing exactly `128x0e+128x1o`, `128x0e`, with no learned `l=2`.
 - [ ] Run a small real-geometry rotation/permutation smoke test without starting a training job.
 - [ ] Commit Task 5 files and receipts excluding large feature arrays.
-

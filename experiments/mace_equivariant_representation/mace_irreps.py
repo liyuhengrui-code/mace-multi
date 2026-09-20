@@ -90,4 +90,3 @@ def split_node_irreps(model, node_feats: torch.Tensor) -> Tuple[LayerFeatures, .
         layers.append(_split_layer(node_feats[:, start:stop], irreps))
         start = stop
     return tuple(layers)
-

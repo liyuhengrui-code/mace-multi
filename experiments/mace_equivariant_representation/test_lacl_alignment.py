@@ -122,4 +122,3 @@ def test_pair_audit_requires_different_declared_domains():
     rows = [{"pair_id": "a", "domain": "dft", "atom_ids": [0], "atomic_numbers": [6]}]
     with pytest.raises(ValueError, match="different geometry domains"):
         audit_geometry_pairs(rows, rows)
-

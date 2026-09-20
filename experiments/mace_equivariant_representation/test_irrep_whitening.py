@@ -143,4 +143,3 @@ def test_rejects_layout_changes_after_fit():
 
     with pytest.raises(ValueError, match="irrep layout"):
         whitener.transform((changed,), numbers)
-
