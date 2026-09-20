@@ -33,3 +33,18 @@ whitened MACE scalar channels and element embeddings.  MACE vectors remain in
 the separately audited atomic representation and are never flattened into a
 rotation-dependent structure vector.
 
+## LACL
+
+- Paper: Park et al., *Low-resource molecular property prediction using
+  geometry-aware pretraining*, Nature Computational Science 2023.
+- Official repository: <https://github.com/parkyjmit/LACL>
+- Audited upstream revision: `6e996e84b8bbb03a3f2cebe9a1abaaefe0940166`
+- Upstream license: MIT, copyright 2023 parkyjmit.
+
+`lacl_alignment.py` ports the official `model/bgrl.py` behavior: the
+`2 - 2 cosine` projection loss, BentIdentity predictor, frozen target encoder,
+and the EMA coefficient that rises from the base decay to one on a cosine
+schedule.  The SWAP adaptation adds a strict data gate: source and target rows
+must have identical pair identifiers, atom identifiers, order, and elements,
+while declaring different geometry domains.  It deliberately provides no
+nearest-neighbor or feature-similarity pairing fallback.
