@@ -27,17 +27,26 @@ sparse neighborhoods include every distance-boundary tie (within roundoff)
 to avoid atom-index-dependent selections. These are not claimed as unmodified
 upstream behavior. A tiny `1e-12` variance floor also handles degenerate sets.
 
-For SWAP small molecules, one molecular configuration is one geometric atom
-set.  Its single block has a self edge, so atom attention is active and the
-block-level attention is mathematically present but degenerates to weight one.
-No reaction role, NMS label, head/middle/tail tier, or validation distribution
-defines the set.
+The original scalar-only wrapper uses one atom-set block per molecule.
+`vector_get.py` explicitly extends this: the molecular atom set and a centroid
+anchor form two blocks connected by self and cross edges. Coordinate channels
+`[R, R + V_1, ..., R + V_128]` carry **all** whitened MACE vectors through GET's
+multi-coordinate-channel core. The anchor has the physical centroid in every
+channel and a learned invariant hidden state. It makes common vector modes
+observable without introducing an external orientation. Channel scale is one
+angstrom. No reaction role, NMS label or head/middle/tail tier defines the set.
+This adapter is not an original GET interface, nor an exact paper reproduction.
 
-GET accepts invariant `H` plus equivariant coordinates `Z`; it does not accept
-general MACE spherical-tensor node states.  Consequently the GET branch uses
-whitened MACE scalar channels and element embeddings.  MACE vectors remain in
-the separately audited atomic representation and are never flattened into a
-rotation-dependent structure vector.
+`denoising.py` follows upstream `models/pretrain_model.py`: a SiLU/Linear/
+SiLU/Linear auxiliary energy head on block states, graph energy summed over
+blocks, predicted noise `-grad(energy, physical_positions)`, and half the mean
+graph-summed squared error against standard normal perturbations. The official
+block/graph normalized-sum readout is retained. The single-molecule adaptation
+uses 50 log-spaced physical noise scales from 0.01 to 1 angstrom, rather than
+the original receptor/ligand perturbation and coordinate normalization.
+Frozen MACE features and their coordinate derivatives are recomputed from
+noisy coordinates, never supplied from the clean cache during denoising.
+No claim of improved PES accuracy follows from denoising loss alone.
 
 ## LACL
 
