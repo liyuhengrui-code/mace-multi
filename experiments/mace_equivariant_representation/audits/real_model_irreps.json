@@ -1,0 +1,18 @@
+{
+  "checkpoint": "/mnt/public/lyh/home/workspace/rlyh/model_ini_dorts/experiments/swap_threelevel_maxherding_20260918/lowbudget_v1/initial_dft.model",
+  "checkpoint_sha256": "fc7ad5135bf8fbb274e88ed8eafce335c6efffa60235d942a2d88f68f2010657",
+  "has_persistent_l2": false,
+  "kind": "mace_model_irrep_audit",
+  "layer_irreps": [
+    "128x0e+128x1o",
+    "128x0e"
+  ],
+  "model_class": "mace.modules.models.ScaleShiftMACE",
+  "num_interactions": 2,
+  "persistent_degrees": [
+    0,
+    1
+  ],
+  "schema": "mace-equivariant-representation-v1",
+  "spherical_harmonics_irreps": "1x0e+1x1o+1x2e+1x3o"
+}

@@ -1,0 +1,75 @@
+{
+  "atom_count": 9,
+  "checkpoint": "/mnt/public/lyh/home/workspace/rlyh/model_ini_dorts/experiments/swap_threelevel_maxherding_20260918/lowbudget_v1/initial_dft.model",
+  "checkpoint_sha256": "fc7ad5135bf8fbb274e88ed8eafce335c6efffa60235d942a2d88f68f2010657",
+  "geometry": "/mnt/public/lyh/home/workspace/rlyh/model_ini_dorts/data-swap/datasets/labeled_repartition_20260918_v1/split_reactive_pes_balanced_v1/train/geometry.h5",
+  "geometry_keys": [
+    "frame_ids",
+    "master_indices",
+    "numbers",
+    "positions",
+    "ptr",
+    "uids"
+  ],
+  "geometry_sha256": "f8971e0e69f68dffa243ccc3b3e3b5d2273ff2861921f72e5e218dba1d11bcc8",
+  "kind": "real_mace_geometry_equivariance_smoke",
+  "labels_read": false,
+  "layers": [
+    {
+      "irreps": "128x0e+128x1o",
+      "layer": 0,
+      "permutation_scalar_max_abs": 2.220446049250313e-16,
+      "permutation_vector_max_abs": 2.7755575615628914e-16,
+      "rotation_scalar_max_abs": 6.661338147750939e-16,
+      "rotation_vector_max_abs": 5.551115123125783e-16
+    },
+    {
+      "irreps": "128x0e",
+      "layer": 1,
+      "permutation_scalar_max_abs": 1.2212453270876722e-15,
+      "permutation_vector_max_abs": 0.0,
+      "rotation_scalar_max_abs": 2.6645352591003757e-15,
+      "rotation_vector_max_abs": 0.0
+    }
+  ],
+  "maximum_abs_error": 2.6645352591003757e-15,
+  "passed": true,
+  "permutation": [
+    1,
+    6,
+    0,
+    7,
+    8,
+    5,
+    3,
+    4,
+    2
+  ],
+  "rotation_matrix": [
+    [
+      -0.937114323090646,
+      0.12284870908003806,
+      0.32668783285535524
+    ],
+    [
+      0.2760169963809572,
+      -0.3120214228878467,
+      0.9090969416777719
+    ],
+    [
+      0.2136149881613999,
+      0.942099159503081,
+      0.25849141280977456
+    ]
+  ],
+  "rotation_seed": 20260920,
+  "schema": "mace-equivariant-representation-v1",
+  "source_split": "train",
+  "tolerance": 1e-10,
+  "translation": [
+    1.2,
+    -0.7,
+    2.4
+  ],
+  "uid": "swapgeom_3816e3af161c764414a75c1e42226f5f089ef7d80836dc84a24f402ab9a3dbf4"
+}
